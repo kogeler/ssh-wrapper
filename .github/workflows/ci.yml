@@ -120,7 +120,8 @@ jobs:
             dist/ssh_wrapper-*.tar.gz
           if-no-files-found: error
           compression-level: 0
-          retention-days: 1
+          # Publication may wait up to 30 days for pypi environment approval.
+          retention-days: 30
 
   openssh-acceptance:
     name: Hermetic real OpenSSH acceptance

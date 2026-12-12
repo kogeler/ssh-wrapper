@@ -176,8 +176,10 @@ def pip_audit(label: str, arguments: list[str]) -> frozenset[Finding]:
     try:
         report = json.loads(completed.stdout)
     except json.JSONDecodeError as error:
+        # pip-audit also exits 1 for fatal errors, reported only on stderr.
         raise AuditError(
-            f"pip-audit returned invalid JSON for {label}: {error}"
+            f"pip-audit failed for {label}: "
+            f"{completed.stderr.strip() or f'invalid JSON report: {error}'}"
         ) from error
     return findings(report)
 

@@ -84,8 +84,9 @@ release; drafts and prereleases MUST NOT count as published stable versions.
 **Contract:** Reusable CI's distribution job MUST build and smoke the
 wheel/sdist once and, for the trusted release caller only, upload that exact
 pair as one immutable workflow artifact. No other maintained workflow MAY set
-that upload input. Release jobs MUST consume it without any rebuild for PyPI
-and GitHub. Published or draft tags, targets, notes, metadata, asset names,
+that upload input. The artifact MUST outlive the 30-day window in which a
+protected publication environment can await approval. Release jobs MUST
+consume it without any rebuild for PyPI and GitHub. Published or draft tags, targets, notes, metadata, asset names,
 sizes, and hashes MUST be verified; conflict MUST fail without moving tags,
 deleting assets, or overwriting files.
 

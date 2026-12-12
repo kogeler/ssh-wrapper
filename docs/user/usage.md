@@ -64,9 +64,11 @@ subprocesses, including when its own task is cancelled.
 
 ## Own a long-lived remote child
 
-Use `OwnedRemoteProcess` only when the remote target provides `python3` and the
-POSIX process/session operations used by the supervisor, and the child should
-remain tied to a heartbeat lease (Linux loopback is covered by acceptance):
+Use `OwnedRemoteProcess` only when the remote target provides `python3`, a
+POSIX-compatible login shell (csh and tcsh cannot run the multi-line
+supervisor), and the POSIX process/session operations used by the supervisor,
+and the child should remain tied to a heartbeat lease (Linux loopback is
+covered by acceptance):
 
 ```python
 from ssh_wrapper import OpenSSHMaster, OwnedRemoteProcess

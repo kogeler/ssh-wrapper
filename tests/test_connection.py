@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import asyncio
+import errno
 import os
 import shlex
 import shutil
@@ -621,6 +622,41 @@ async def test_control_check_cancellation_reaps_its_process(
 
 
 @pytest.mark.asyncio
+async def test_cancelled_check_with_failed_cleanup_keeps_a_healthy_master(
+    settings: SSHMasterSettings, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    master = OpenSSHMaster(
+        settings, ConnectionSpec.from_alias("test-target"), runtime_base=tmp_path
+    )
+    await master.start()
+    pid_file = tmp_path / "control.pid"
+    original = connection_module.stop_group
+    failing = True
+
+    async def stop_then_fail(process: asyncio.subprocess.Process, grace: float) -> None:
+        await original(process, grace)
+        if failing:
+            raise TimeoutError("owned cleanup failed after stopping")
+
+    monkeypatch.setattr(connection_module, "stop_group", stop_then_fail)
+    monkeypatch.setenv("FAKE_SSH_HANG_CONTROL", "check")
+    monkeypatch.setenv("FAKE_SSH_CONTROL_PID", str(pid_file))
+    check = asyncio.create_task(master.ensure_ready())
+    try:
+        async with asyncio.timeout(2):
+            while not pid_file.exists():
+                await asyncio.sleep(0.01)
+        check.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await check
+        assert master.state is ConnectionState.READY
+    finally:
+        failing = False
+        monkeypatch.delenv("FAKE_SSH_HANG_CONTROL")
+        await master.close()
+
+
+@pytest.mark.asyncio
 async def test_startup_deadline_also_bounds_control_checks(
     settings: SSHMasterSettings, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -657,6 +693,32 @@ async def test_runtime_failure_has_stable_path_free_error_and_terminal_state(
 
 
 @pytest.mark.asyncio
+async def test_runtime_removal_failure_is_path_free_and_terminal(
+    settings: SSHMasterSettings, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    master = OpenSSHMaster(
+        settings, ConnectionSpec.from_alias("test-target"), runtime_base=tmp_path
+    )
+    await master.start()
+    runtime = master.runtime_dir
+    assert runtime is not None
+
+    def refuse(path: Path) -> None:
+        raise OSError(errno.ENOTEMPTY, "Directory not empty", str(path))
+
+    monkeypatch.setattr(connection_module.shutil, "rmtree", refuse)
+    with pytest.raises(SSHError) as error:
+        await master.close()
+    monkeypatch.undo()
+    assert error.value.code == "connection_close_failed"
+    assert str(tmp_path) not in str(error.value)
+    assert error.value.__cause__ is None and error.value.__suppress_context__
+    assert master.state is ConnectionState.CLOSED
+    assert master.process is not None and master.process.returncode is not None
+    shutil.rmtree(runtime)
+
+
+@pytest.mark.asyncio
 async def test_closing_during_readiness_cannot_restore_ready_or_lost_state(
     settings: SSHMasterSettings, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -683,6 +745,41 @@ async def test_closing_during_readiness_cannot_restore_ready_or_lost_state(
         await check
     assert error.value.code == "connection_lost"
     assert master.state is ConnectionState.CLOSED
+
+
+@pytest.mark.asyncio
+async def test_close_racing_a_finishing_readiness_check_cancels_startup(
+    settings: SSHMasterSettings, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    master = OpenSSHMaster(
+        settings, ConnectionSpec.from_alias("test-target"), runtime_base=tmp_path
+    )
+    entered, release = asyncio.Event(), asyncio.Event()
+    original = master._control_operation
+
+    async def released_check(operation: str) -> tuple[int, bytes, bytes]:
+        if operation == "check":
+            entered.set()
+            await release.wait()
+            return 0, b"", b""
+        return await original(operation)
+
+    monkeypatch.setattr(master, "_control_operation", released_check)
+    startup = asyncio.create_task(master.start())
+    await entered.wait()
+    # Queue closure before the readiness step that would publish READY.
+    closing = asyncio.create_task(master.close())
+    release.set()
+    observed = []
+    for _ in range(5):
+        await asyncio.sleep(0)
+        observed.append(master.state)
+    with pytest.raises(asyncio.CancelledError):
+        await startup
+    await closing
+    assert ConnectionState.READY not in observed
+    assert master.state is ConnectionState.CLOSED
+    assert master.runtime_dir is not None and not master.runtime_dir.exists()
 
 
 @pytest.mark.asyncio

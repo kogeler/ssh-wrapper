@@ -270,7 +270,7 @@ def test_release_reuses_ci_and_shared_python_distributions() -> None:
         "Publish matching GitHub release"
     )
     assert "compression-level: 0" in ci
-    assert "retention-days: 1" in ci
+    assert "retention-days: 30" in ci
     release_ci = release.split("\n  ci:", 1)[1].split("\n  publish-pypi:", 1)[0]
     assert "needs: release-state" in release_ci
     assert "if: needs.release-state.outputs.release_required == 'true'" in release_ci

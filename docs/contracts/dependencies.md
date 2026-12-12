@@ -89,7 +89,8 @@ Without a base it MUST fail on every unreviewed finding. With
 way and fail only for advisories the change introduces; an advisory already
 affecting the same package in the base MUST be reported as a warning. A base
 without a comparable lock MUST fall back to the strict audit. Malformed or
-duplicate exceptions MUST fail; stale exceptions MUST be warnings.
+duplicate exceptions MUST fail; stale exceptions MUST be warnings. A fatal
+pip-audit error MUST fail closed with its own diagnostic.
 
 **Evidence:**
 
@@ -98,6 +99,7 @@ duplicate exceptions MUST fail; stale exceptions MUST be warnings.
 - [`test_base_relative_audit_rejects_introduced_vulnerability`](../../tests/test_dependency_governance.py) - `tests/test_dependency_governance.py::test_base_relative_audit_rejects_introduced_vulnerability`
 - [`test_live_audit_exports_the_universal_lock_and_uv_pin`](../../tests/test_dependency_governance.py) - `tests/test_dependency_governance.py::test_live_audit_exports_the_universal_lock_and_uv_pin`
 - [`test_live_audit_is_strict_without_a_usable_base`](../../tests/test_dependency_governance.py) - `tests/test_dependency_governance.py::test_live_audit_is_strict_without_a_usable_base`
+- [`test_live_audit_reports_fatal_pip_audit_diagnostics`](../../tests/test_dependency_governance.py) - `tests/test_dependency_governance.py::test_live_audit_reports_fatal_pip_audit_diagnostics`
 
 ### `DEP-007` - The dependency graph is read natively from the lock
 

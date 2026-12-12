@@ -425,6 +425,33 @@ class FakeTools:
         )
 
 
+@pytest.mark.parametrize(
+    ("stdout", "stderr", "message"),
+    (
+        ("", "ERROR: Connection to vulnerability service failed\n", "service failed"),
+        ("not json", "", "invalid JSON report"),
+    ),
+)
+def test_live_audit_reports_fatal_pip_audit_diagnostics(
+    monkeypatch: pytest.MonkeyPatch, stdout: str, stderr: str, message: str
+) -> None:
+    fake = FakeTools({})
+
+    def fatal(
+        command: list[str], **options: object
+    ) -> subprocess.CompletedProcess[object]:
+        if command[0] == sys.executable:
+            fake.commands.append(command)
+            return subprocess.CompletedProcess(command, 1, stdout, stderr)
+        return fake(command, **options)
+
+    monkeypatch.setattr(dependency_audit.subprocess, "run", fatal)
+    with pytest.raises(dependency_audit.AuditError) as raised:
+        dependency_audit.live_findings(ROOT, "uv", None)
+    assert str(raised.value).startswith("pip-audit failed for uv.lock: ")
+    assert message in str(raised.value)
+
+
 @pytest.mark.parametrize("comparable", (True, False))
 def test_live_audit_exports_the_universal_lock_and_uv_pin(
     monkeypatch: pytest.MonkeyPatch, comparable: bool

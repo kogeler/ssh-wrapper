@@ -64,7 +64,8 @@ or an engine-injected init binary. The server image MUST supply its own init.
 
 **Contract:** The runtime MUST remain third-party-dependency-free. Consumers
 MUST provide a compatible native OpenSSH client; only consumers using
-`OwnedRemoteProcess` MUST also provide `python3` on the remote target.
+`OwnedRemoteProcess` MUST also provide `python3` and a POSIX-compatible login
+shell on the remote target.
 
 **Evidence:**
 

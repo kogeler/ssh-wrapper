@@ -34,13 +34,15 @@ on PyPI.
 
 **Contract:** A package build MUST run without network access after the locked
 packaging environment exists, MUST produce exactly one `py3-none-any` wheel and
-one normalized sdist, and MUST make equivalent clean trees byte-identical.
+one normalized sdist, and MUST make equivalent clean trees byte-identical
+independent of the builder's user and group identity.
 These are Python distribution archives, not standalone applications; the build
 MUST NOT produce native executables or platform-specific application bundles.
 
 **Evidence:**
 
 - [`test_normalization_makes_equivalent_archives_byte_identical`](../../tests/test_distribution_tools.py) - `tests/test_distribution_tools.py::test_normalization_makes_equivalent_archives_byte_identical`
+- [`test_sdist_normalization_drops_builder_identity_pax_records`](../../tests/test_distribution_tools.py) - `tests/test_distribution_tools.py::test_sdist_normalization_drops_builder_identity_pax_records`
 - [`test_package_make_contract_builds_smokes_and_reuses_exact_pair`](../../tests/test_package_metadata.py) - `tests/test_package_metadata.py::test_package_make_contract_builds_smokes_and_reuses_exact_pair`
 
 ### `PKG-004` - Archive inventories are exact and typed

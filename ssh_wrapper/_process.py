@@ -8,6 +8,8 @@ from __future__ import annotations
 import asyncio
 import os
 import signal
+from collections.abc import Coroutine
+from contextlib import suppress
 from typing import Any
 
 
@@ -16,13 +18,21 @@ async def complete_task[T](task: asyncio.Task[T]) -> T:
     cancelled = False
     while not task.done():
         try:
-            await asyncio.shield(task)
+            # Unlike shield(), wait() never raises the task's own exception, so
+            # a cleanup failure cannot replace a pending caller cancellation.
+            await asyncio.wait((task,))
         except asyncio.CancelledError:
             cancelled = True
-    result = task.result()
     if cancelled:
-        raise asyncio.CancelledError
-    return result
+        error = None if task.cancelled() else task.exception()
+        raise asyncio.CancelledError from error
+    return task.result()
+
+
+async def complete_cleanup_after_failure(cleanup: Coroutine[Any, Any, None]) -> None:
+    """Finish owned cleanup without letting its failure mask the primary error."""
+    with suppress(Exception):
+        await complete_task(asyncio.create_task(cleanup))
 
 
 async def wait_exit(process: asyncio.subprocess.Process) -> int:

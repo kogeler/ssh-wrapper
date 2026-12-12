@@ -429,3 +429,33 @@ async def test_probe_cleanup_kills_descendants_after_the_probe_leader_exits(
             with suppress(ProcessLookupError):
                 os.killpg(int(leader.read_text()), signal.SIGKILL)
         await asyncio.gather(task, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+async def test_cancelled_probe_keeps_cancellation_when_cleanup_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    program = tmp_path / "hanging-probe"
+    pid_path = tmp_path / "probe.pid"
+    write_executable(
+        program,
+        "#!__PYTHON__\nimport os, pathlib, time\n"
+        f"pathlib.Path({str(pid_path)!r}).write_text(str(os.getpid()))\n"
+        "time.sleep(60)\n",
+    )
+    original = session_environment.stop_group
+
+    async def stop_then_fail(process: asyncio.subprocess.Process, grace: float) -> None:
+        await original(process, grace)
+        raise TimeoutError("owned cleanup failed after stopping")
+
+    monkeypatch.setattr(session_environment, "stop_group", stop_then_fail)
+    task = asyncio.create_task(session_environment._run_probe(program, (), os.environ))
+    async with asyncio.timeout(1):
+        while not pid_path.exists():
+            await asyncio.sleep(0.01)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    with pytest.raises(ProcessLookupError):
+        os.kill(int(pid_path.read_text()), 0)

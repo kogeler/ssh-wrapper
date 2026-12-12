@@ -280,6 +280,26 @@ async def test_supervisor_observes_child_exit_without_waiting_for_next_heartbeat
         await remote.close()
 
 
+@pytest.mark.asyncio
+async def test_child_signal_death_reports_the_shell_status() -> None:
+    remote = OwnedRemoteProcess(
+        cast(OpenSSHMaster, LocalMux()),
+        (
+            sys.executable,
+            "-c",
+            "import os, signal; os.kill(os.getpid(), signal.SIGTERM)",
+        ),
+        heartbeat_interval=0.05,
+        lease_timeout=1,
+        grace_timeout=0.1,
+    )
+    await remote.start()
+    try:
+        assert await asyncio.wait_for(remote.wait(), timeout=5) == 128 + signal.SIGTERM
+    finally:
+        await remote.close()
+
+
 @pytest.mark.parametrize("timeout", (float("nan"), float("inf"), -float("inf")))
 def test_remote_timeouts_reject_nonfinite_values(timeout: float) -> None:
     for field in ("heartbeat_interval", "lease_timeout", "grace_timeout"):
@@ -372,6 +392,45 @@ async def test_remote_close_cancels_pending_start_without_spawning() -> None:
     await asyncio.wait_for(remote.close(), timeout=1)
     with pytest.raises(asyncio.CancelledError):
         await startup
+    assert remote.process is None
+
+
+@pytest.mark.asyncio
+async def test_remote_close_racing_finished_readiness_never_spawns(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    entered, release = asyncio.Event(), asyncio.Event()
+    spawned: list[tuple[str, ...]] = []
+    original = asyncio.create_subprocess_exec
+
+    class PendingMux(LocalMux):
+        async def ensure_ready(self) -> None:
+            entered.set()
+            await release.wait()
+
+    async def recording_spawn(
+        *argv: str, **options: object
+    ) -> asyncio.subprocess.Process:
+        spawned.append(argv)
+        return await original(*argv, **options)
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", recording_spawn)
+    remote = OwnedRemoteProcess(
+        cast(OpenSSHMaster, PendingMux()),
+        (sys.executable, "-c", "import time; time.sleep(60)"),
+        heartbeat_interval=0.05,
+        lease_timeout=1,
+        grace_timeout=0.1,
+    )
+    startup = asyncio.create_task(remote.start())
+    await entered.wait()
+    # Queue closure before the readiness step that would spawn the supervisor.
+    closing = asyncio.create_task(remote.close())
+    release.set()
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(startup, timeout=2)
+    await asyncio.wait_for(closing, timeout=2)
+    assert spawned == []
     assert remote.process is None
 
 

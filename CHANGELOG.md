@@ -8,8 +8,9 @@ All notable changes to this independent package are documented here.
 
 ### Changed
 
-- Keep the runtime library unchanged and free of third-party dependencies;
-  this release reorganizes its maintainer tooling and automation.
+- Keep the runtime library free of third-party dependencies; apart from the
+  fixes below, this release reorganizes its maintainer tooling and
+  automation.
 - Replace the four pip-compile `requirements-*.in`/`.txt` pairs and the
   isolated resolver bootstrap with one universal `uv.lock`. `pyproject.toml`
   now declares lower-bounded `dev`, `test`, `package`, and `docs` dependency
@@ -39,6 +40,37 @@ All notable changes to this independent package are documented here.
   repositories now blocks, to `pull_request`. It writes only for branches of
   this repository and renders the exact head's changelog; a pull request from
   a fork keeps its description unchanged.
+- Document that `OwnedRemoteProcess` needs a POSIX-compatible remote login
+  shell; csh and tcsh cannot run its multi-line supervisor program.
+
+### Fixed
+
+- `close()` called while `OpenSSHMaster.start()` was finishing its readiness
+  check could let `start()` report success and restore the ready state on a
+  master that was already closing. The same race could let
+  `OwnedRemoteProcess.start()` launch a remote supervisor after `close()`.
+  Closing now cancels a pending start immediately.
+- When the owned cleanup of a cancelled control check or session-environment
+  probe failed, the cleanup error replaced `CancelledError`, so a cancelled
+  `ensure_ready()` could mark a healthy master permanently lost.
+  Cancellation now always takes precedence over cleanup failures.
+- A failure to remove the private runtime directory in `OpenSSHMaster.close()`
+  raised a raw `OSError` that exposed the private path and left the master in
+  the closing state. It now raises a path-free `connection_close_failed`
+  `SSHError` and the master still ends closed.
+- `SSHError` can now be pickled and copied; reconstruction previously failed
+  because only the message was retained.
+- A supervised remote child killed by signal N now reports status 128 + N, as
+  POSIX shells do, instead of 256 - N.
+- The normalized sdist no longer keeps the builder's user and group IDs or
+  names when they were stored as PAX records, as happens with large directory
+  service IDs or long user names; such builds previously failed the sdist
+  ownership check and were not byte-identical across builders.
+- `make audit` now reports pip-audit's own diagnostic, such as a vulnerability
+  service connection error, instead of an unrelated invalid-JSON message.
+- Keep the release distribution artifact for 30 days, the longest time the
+  protected `pypi` environment can await approval; a later approval previously
+  failed because the one-day artifact had expired.
 
 ## [0.1.1] - 2026-09-08
 

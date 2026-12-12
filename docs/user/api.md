@@ -86,7 +86,9 @@ local subprocess (initially `None`). Observe them without changing ownership.
 After close, a recorded runtime path may remain available as a value even though
 the directory has been removed. Concurrent closes wait for the same cleanup;
 closing during startup cancels that start. Cancellation of `start()` or `close()`
-finishes owned cleanup before propagating `CancelledError`.
+finishes owned cleanup before propagating `CancelledError`, even if that cleanup
+fails. If the runtime directory cannot be removed, `close()` raises a path-free
+`connection_close_failed` error and the master still ends closed.
 
 Mux construction requires runtime state created by this owner. The caller owns
 ordinary secondary subprocesses created from the returned vectors.
@@ -116,7 +118,8 @@ heartbeat interval comfortably shorter than the lease to allow for scheduling
 and transport delays. `tail_bytes` is a positive integer retention bound; invalid
 values raise `ValueError`, and the default is 16 KiB.
 The object exposes a fixed 4 KiB `stdout_head`, bounded `stdout_tail` and
-`stderr_tail`, and the local mux `returncode`. `await start()` is single-use,
+`stderr_tail`, and the local mux `returncode`; a child killed by signal N
+reports 128 + N. `await start()` is single-use,
 `await wait()` observes completion and finishes bounded output draining, and
 `await close()` releases ownership. Cancelling `wait()` only stops that wait:
 heartbeats and the child continue, so use `close()` in a `finally` block to release

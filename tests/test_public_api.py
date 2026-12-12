@@ -5,8 +5,10 @@
 
 from __future__ import annotations
 
+import copy
 import importlib.metadata
 import inspect
+import pickle
 import re
 from pathlib import Path
 
@@ -47,6 +49,21 @@ def test_error_without_details_has_the_minimal_stable_shape() -> None:
         "error": "connection_lost",
         "message": "the master is unavailable",
     }
+
+
+def test_error_survives_pickling_and_copying() -> None:
+    error = ssh_wrapper.SSHError(
+        "missing_dependency", "required command not found", {"command": "ssh"}
+    )
+    for restored in (
+        pickle.loads(pickle.dumps(error)),
+        copy.copy(error),
+        copy.deepcopy(error),
+    ):
+        assert type(restored) is ssh_wrapper.SSHError
+        assert restored == error and restored is not error
+        assert str(restored) == "required command not found"
+        assert restored.to_dict() == error.to_dict()
 
 
 def test_public_api_documentation_matches_the_exported_surface() -> None:

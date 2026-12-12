@@ -35,7 +35,8 @@ to a state that can authenticate again.
 Closing during startup MUST prevent a later authentication. Concurrent closure
 MUST join the same cleanup; cancellation MUST be propagated only after owned
 startup or close resources are reclaimed. An in-flight readiness check MUST NOT
-restore READY or LOST after closing.
+restore READY or LOST after closing, and a startup step already queued when
+closure begins MUST NOT publish READY.
 
 **Evidence:**
 
@@ -44,6 +45,7 @@ restore READY or LOST after closing.
 - [`test_master_close_during_environment_resolution_cannot_authenticate`](../../tests/test_connection.py) - `tests/test_connection.py::test_master_close_during_environment_resolution_cannot_authenticate`
 - [`test_cancelled_and_concurrent_master_close_complete_cleanup`](../../tests/test_connection.py) - `tests/test_connection.py::test_cancelled_and_concurrent_master_close_complete_cleanup`
 - [`test_closing_during_readiness_cannot_restore_ready_or_lost_state`](../../tests/test_connection.py) - `tests/test_connection.py::test_closing_during_readiness_cannot_restore_ready_or_lost_state`
+- [`test_close_racing_a_finishing_readiness_check_cancels_startup`](../../tests/test_connection.py) - `tests/test_connection.py::test_close_racing_a_finishing_readiness_check_cancels_startup`
 
 ### `API-004` - Secondary command construction is mux-only
 
@@ -61,13 +63,18 @@ fallback. Transport forms MUST not embed a destination.
 
 **Contract:** Expected library failures MUST use `SSHError` with a stable code,
 human-readable message, and optional structured details. An empty details map
-MUST be omitted from `to_dict()`.
+MUST be omitted from `to_dict()`. Errors MUST survive pickling and copying with
+all three fields. A failure to remove the private runtime directory during
+`close()` MUST raise a path-free `connection_close_failed` error and still end in
+the closed state.
 
 **Evidence:**
 
 - [`test_error_without_details_has_the_minimal_stable_shape`](../../tests/test_public_api.py) - `tests/test_public_api.py::test_error_without_details_has_the_minimal_stable_shape`
 - [`test_start_failure_is_bounded_path_free_and_cleans_runtime`](../../tests/test_connection.py) - `tests/test_connection.py::test_start_failure_is_bounded_path_free_and_cleans_runtime`
 - [`test_runtime_failure_has_stable_path_free_error_and_terminal_state`](../../tests/test_connection.py) - `tests/test_connection.py::test_runtime_failure_has_stable_path_free_error_and_terminal_state`
+- [`test_error_survives_pickling_and_copying`](../../tests/test_public_api.py) - `tests/test_public_api.py::test_error_survives_pickling_and_copying`
+- [`test_runtime_removal_failure_is_path_free_and_terminal`](../../tests/test_connection.py) - `tests/test_connection.py::test_runtime_removal_failure_is_path_free_and_terminal`
 
 ### `API-006` - Remote process ownership is explicit and observable
 
@@ -78,7 +85,8 @@ positive `tail_bytes` precondition, it MUST expose
 bounded stdout and stderr evidence plus the local mux status; and make repeated
 local closure safe. Invalid retention limits MUST fail rather than disable the
 bound. Concurrent start attempts MUST NOT spawn multiple supervisors; closing a
-pending start MUST prevent later spawning. Cancellation of `close()` MUST finish
+pending start MUST prevent later spawning, even when its readiness step is
+already queued. Cancellation of `close()` MUST finish
 owned cleanup before propagating. Cancellation of `wait()` MUST remain observer
 cancellation, without implicitly ending a running child's ownership.
 
@@ -89,6 +97,7 @@ cancellation, without implicitly ending a running child's ownership.
 - [`test_owner_eof_terminates_only_the_owned_remote_group`](../../tests/test_remote_process.py) - `tests/test_remote_process.py::test_owner_eof_terminates_only_the_owned_remote_group`
 - [`test_remote_start_is_single_use_even_while_readiness_is_pending`](../../tests/test_remote_process.py) - `tests/test_remote_process.py::test_remote_start_is_single_use_even_while_readiness_is_pending`
 - [`test_remote_close_cancels_pending_start_without_spawning`](../../tests/test_remote_process.py) - `tests/test_remote_process.py::test_remote_close_cancels_pending_start_without_spawning`
+- [`test_remote_close_racing_finished_readiness_never_spawns`](../../tests/test_remote_process.py) - `tests/test_remote_process.py::test_remote_close_racing_finished_readiness_never_spawns`
 - [`test_remote_cancelled_close_still_reaps_child_and_drains`](../../tests/test_remote_process.py) - `tests/test_remote_process.py::test_remote_cancelled_close_still_reaps_child_and_drains`
 - [`test_bounded_storage_rejects_invalid_limits`](../../tests/test_remote_process.py) - `tests/test_remote_process.py::test_bounded_storage_rejects_invalid_limits`
 - [`test_bounded_storage_checks_initial_data_and_mutated_limits`](../../tests/test_remote_process.py) - `tests/test_remote_process.py::test_bounded_storage_checks_initial_data_and_mutated_limits`
