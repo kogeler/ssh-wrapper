@@ -97,39 +97,31 @@ def test_make_scopes_every_environment_and_preserves_other_owners(
     tmp_path: Path,
 ) -> None:
     shutil.copy2(ROOT / "Makefile", tmp_path / "Makefile")
-    (tmp_path / "tools").mkdir()
+    (tmp_path / "tools/uv").mkdir(parents=True)
     shutil.copy2(ROOT / "tools/machine.py", tmp_path / "tools/machine.py")
     shutil.copy2(
-        ROOT / "tools/dependency_policy.py", tmp_path / "tools/dependency_policy.py"
+        ROOT / "tools/uv/requirements.txt", tmp_path / "tools/uv/requirements.txt"
     )
-    shutil.copy2(ROOT / "pyproject.toml", tmp_path / "pyproject.toml")
     selected = machine.repository_venv_root()
-    owned = [
-        tmp_path / selected / audience
-        for audience in ("dev", "test", "package", "docs", "lock")
-    ]
+    groups = ("dev", "test", "package", "docs")
+    owned = [tmp_path / selected / name for name in (*groups, "uv")]
     preserved = [
         tmp_path / ".venv",
         tmp_path / ".venv-dev",
         tmp_path / ".venv-lock",
+        tmp_path / selected / "lock",
         tmp_path / ".venvs" / ("f" * 64) / "cpython-3.14" / "dev",
         tmp_path / selected.parent / "cpython-3.99" / "test",
     ]
     for path in (*owned, *preserved):
         path.mkdir(parents=True)
         (path / "sentinel").write_text("keep", encoding="ascii")
-    for audience in ("dev", "test", "package", "docs"):
-        (tmp_path / f"requirements-{audience}.txt").touch()
     dry_run = subprocess.run(
         [
             "make",
             "--no-print-directory",
             "-n",
-            "venv-dev",
-            "venv-test",
-            "venv-package",
-            "venv-docs",
-            "venv-lock",
+            *(f"venv-{name}" for name in (*groups, "uv")),
             f"PY={sys.executable}",
         ],
         cwd=tmp_path,
@@ -138,8 +130,13 @@ def test_make_scopes_every_environment_and_preserves_other_owners(
         check=False,
     )
     assert dry_run.returncode == 0, dry_run.stderr
-    for path in owned:
-        assert f'-m venv "{path.relative_to(tmp_path)}"' in dry_run.stdout
+    uv_root = selected / "uv"
+    assert f'-m venv "{uv_root}"' in dry_run.stdout
+    for name in groups:
+        assert (
+            f"UV_PROJECT_ENVIRONMENT='{selected / name}' {uv_root / 'bin/uv'} sync "
+            in dry_run.stdout
+        )
     cleaned = subprocess.run(
         ["make", "--no-print-directory", "clean", f"PY={sys.executable}"],
         cwd=tmp_path,

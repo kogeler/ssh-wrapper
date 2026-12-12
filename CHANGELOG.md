@@ -4,6 +4,42 @@ All notable changes to this independent package are documented here.
 
 ## Unreleased
 
+## [0.2.0] - 2026-12-12
+
+### Changed
+
+- Keep the runtime library unchanged and free of third-party dependencies;
+  this release reorganizes its maintainer tooling and automation.
+- Replace the four pip-compile `requirements-*.in`/`.txt` pairs and the
+  isolated resolver bootstrap with one universal `uv.lock`. `pyproject.toml`
+  now declares lower-bounded `dev`, `test`, `package`, and `docs` dependency
+  groups; Make installs a hash-pinned uv from `tools/uv/requirements.txt` and
+  syncs every machine-scoped environment with `uv sync --locked --no-build`,
+  third-party wheels only.
+- Refresh every locked maintainer tool, including mypy 2.4.1, Ruff 0.17.7,
+  pytest 9.2.0, pytest-asyncio 1.5.0, build 1.6.1, setuptools 84.2.1, and
+  mkdocs-material 9.8.2, and set the pytest-asyncio fixture loop scope
+  explicitly.
+- Switch Dependabot to the native `uv` ecosystem with transitive updates, at
+  most one open version update per ecosystem, automatic rebases, a seven-day
+  cooldown, and one grouped security update, so dependency updates no longer
+  conflict with each other. A separate `pip` ecosystem updates the hash-pinned
+  uv.
+- Move the vulnerability audit into its own CI job that fails a pull request
+  only for advisories the change introduces; advisories already present in the
+  base graph are reported as warnings, and a release still audits the complete
+  graph strictly. The audit now also covers the hash-pinned uv, and stale
+  exceptions are warnings instead of failures.
+- Add one always-reporting `CI result` job for branch protection, run
+  dependency review only on pull requests, remove the custom dependency-graph
+  snapshot submission because GitHub reads `uv.lock` natively, drop pip
+  caches, and update every pinned GitHub Action.
+- Move the workflow that copies `CHANGELOG.md` into pull-request descriptions
+  from `pull_request_target`, which GitHub's default policy for public
+  repositories now blocks, to `pull_request`. It writes only for branches of
+  this repository and renders the exact head's changelog; a pull request from
+  a fork keeps its description unchanged.
+
 ## [0.1.1] - 2026-09-08
 
 ### Fixed

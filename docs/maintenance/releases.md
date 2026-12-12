@@ -12,10 +12,13 @@ notes under `## Unreleased`. Multiple merged PRs can share that section.
 Deliberate release preparation advances `.version`, moves accumulated entries
 into the matching dated section, and leaves an empty `Unreleased` heading.
 
-When a PR changes `CHANGELOG.md`, the trusted PR metadata workflow mirrors its
-newest populated level-two section, normally `Unreleased`, into one managed
-body block. A version change is not required. Manual text outside the markers
-is preserved; malformed markers and concurrent body edits stop synchronization.
+When a PR from a branch of this repository changes `CHANGELOG.md`, the PR
+metadata workflow mirrors its newest populated level-two section, normally
+`Unreleased`, into one managed body block. It runs on `pull_request`, never
+`pull_request_target`, so a fork never receives its write token and a fork's
+body stays unchanged. A version change is not required. Manual text outside the
+markers is preserved; malformed markers and concurrent body edits stop
+synchronization.
 
 Build and inspect a candidate with:
 
@@ -64,17 +67,11 @@ no stored PyPI credential.
 Configure GitHub Pages to use GitHub Actions as its source. Enable private
 vulnerability reporting before publishing the security guidance. Protect
 `main` with pull-request and code-owner review, conversation resolution, and
-blocks on force pushes and branch deletion. Require every stable CI job:
-
-- `Source quality and repository policy`
-- `Compatibility and coverage (Ubuntu 26.04, CPython 3.13)`
-- `Compatibility and coverage (Ubuntu 26.04, CPython 3.14)`
-- `Wheel and sdist installation`
-- `Hermetic real OpenSSH acceptance`
-- `Dependency review and exact-lock audit`
-- `CodeQL (actions)`
-- `CodeQL (python)`
-- `Exact version progression`
+blocks on force pushes and branch deletion. Require only the `CI result` check,
+without requiring the branch to be up to date. That job depends on every other
+CI job, always reports, and fails when any job failed or was cancelled, or on a
+pull request when any job was skipped. Renamed jobs and matrix changes
+therefore never leave a pull request waiting for a check that does not report.
 
 The path-filtered `Strict offline documentation build` must pass on
 documentation changes; do not configure it as an unconditional status check

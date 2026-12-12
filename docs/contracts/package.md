@@ -50,7 +50,7 @@ metadata inventories, MUST include `LICENSE`, README metadata, and `py.typed`,
 MUST use canonical modes and timestamps, and MUST exclude tests, caches,
 private paths, foreign products, and generated repository state. Wheel RECORD
 hashes and sizes MUST match every member. The wheel generator MUST match the
-exact setuptools version owned by `requirements-package.in`.
+exact setuptools version that `uv.lock` resolves for the package group.
 
 **Evidence:**
 

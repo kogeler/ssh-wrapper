@@ -1,2 +1,0 @@
-# Exact direct documentation tools; regenerate requirements-docs.txt with make lock.
-mkdocs-material==9.7.7

@@ -35,6 +35,8 @@ concurrency:
 env:
   PIP_DISABLE_PIP_VERSION_CHECK: "1"
 
+# Python packages come only from uv.lock: exact versions, checked by hash,
+# third-party wheels only. Make installs the hash-pinned uv itself.
 jobs:
   quality:
     name: Source quality and repository policy
@@ -47,13 +49,9 @@ jobs:
           persist-credentials: false
 
       - name: Set up Python
-        uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.14"
-          cache: pip
-          cache-dependency-path: |
-            requirements-dev.txt
-            Makefile
 
       - name: Run source and repository policy contracts
         env:
@@ -77,11 +75,9 @@ jobs:
           persist-credentials: false
 
       - name: Set up declared Python
-        uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: ${{ matrix.python }}
-          cache: pip
-          cache-dependency-path: requirements-test.txt
 
       - name: Run service-independent tests once with blocking coverage
         run: make test-full test-network-block PY=python
@@ -107,20 +103,16 @@ jobs:
           persist-credentials: false
 
       - name: Set up Python
-        uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.14"
-          cache: pip
-          cache-dependency-path: |
-            requirements-dev.txt
-            requirements-package.txt
 
       - name: Build and clean-install both distributions
         run: make package smoke reproducibility PY=python
 
       - name: Hand the gated distributions to the release caller
         if: ${{ inputs.upload_distributions == true }}
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: python-distributions
           path: |
@@ -141,44 +133,62 @@ jobs:
           persist-credentials: false
 
       - name: Set up Python
-        uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.14"
-          cache: pip
-          cache-dependency-path: requirements-test.txt
 
       - name: Run native-client acceptance with the isolated container server
         run: make test-acceptance PY=python
 
-  dependency-review:
-    name: Dependency review and exact-lock audit
+  # Pull requests fail only on vulnerabilities the change introduces; advisories
+  # already present in the base graph are reported as warnings and fixed by
+  # Dependabot's grouped security update. A release run and a manual run audit
+  # the complete graph strictly.
+  audit:
+    name: Vulnerability audit
     runs-on: ubuntu-26.04
     timeout-minutes: 20
+    env:
+      AUDIT_BASE_REF: >-
+        ${{
+          !inputs.upload_distributions &&
+          github.event.pull_request.base.sha ||
+          ''
+        }}
+    steps:
+      - name: Check out repository with its base history
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.14"
+
+      - name: Audit every locked dependency group and uv
+        run: make audit PY=python AUDIT_BASE_REF="$AUDIT_BASE_REF"
+
+  dependency-review:
+    name: Dependency review
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-26.04
+    timeout-minutes: 10
     steps:
       - name: Check out repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
+      # A fork gets no dependency-graph access; the audit job covers it.
       - name: Review same-repository dependency changes
-        if: >-
-          github.event_name == 'pull_request' &&
-          github.event.pull_request.head.repo.full_name == github.repository
-        uses: actions/dependency-review-action@a1d282b36b6f3519aa1f3fc636f609c47dddb294 # v5.0.0
+        if: github.event.pull_request.head.repo.full_name == github.repository
+        uses: actions/dependency-review-action@bbc44d14a204704ccc493733616cd1e93a0321ec # v5.0.1
         with:
           fail-on-severity: moderate
           fail-on-scopes: runtime, development, unknown
           comment-summary-in-pr: never
-
-      - name: Set up Python for exact-lock audit
-        uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
-        with:
-          python-version: "3.14"
-          cache: pip
-          cache-dependency-path: requirements-dev.txt
-
-      - name: Audit every exact lock on every CI event
-        run: make audit PY=python
 
   codeql:
     name: CodeQL (${{ matrix.language }})
@@ -201,13 +211,13 @@ jobs:
           persist-credentials: false
 
       - name: Initialize CodeQL
-        uses: github/codeql-action/init@cdf488f595d80d6e07e03d4674febd5ab45fa938 # v4.37.9
+        uses: github/codeql-action/init@819595899d1cfe1cc8699600736abce75d59edb3 # v4.39.6
         with:
           languages: ${{ matrix.language }}
           queries: security-extended
 
       - name: Analyze
-        uses: github/codeql-action/analyze@cdf488f595d80d6e07e03d4674febd5ab45fa938 # v4.37.9
+        uses: github/codeql-action/analyze@819595899d1cfe1cc8699600736abce75d59edb3 # v4.39.6
         with:
           category: /language:${{ matrix.language }}
 
@@ -236,7 +246,7 @@ jobs:
           persist-credentials: false
 
       - name: Set up Python
-        uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.14"
 
@@ -297,3 +307,30 @@ jobs:
             args="--base-version $base_version --unpublished-base-version $UNPUBLISHED_BASE_VERSION"
           fi
           make version-check PY=python VERSION_ARGS="$args"
+
+  # The only check the default-branch ruleset requires, so renamed jobs or
+  # matrix changes can never leave a pull request waiting for a check that does
+  # not report. always() keeps it reporting when a job fails or is cancelled,
+  # because a skipped required check would count as passing. Dependency review
+  # is skipped by design outside pull requests.
+  result:
+    name: CI result
+    if: always()
+    needs:
+      - quality
+      - compatibility
+      - distribution
+      - openssh-acceptance
+      - audit
+      - dependency-review
+      - codeql
+      - version
+    runs-on: ubuntu-26.04
+    timeout-minutes: 5
+    steps:
+      - name: Fail unless every CI job succeeded
+        if: >-
+          contains(needs.*.result, 'failure') ||
+          contains(needs.*.result, 'cancelled') ||
+          (github.event_name == 'pull_request' && contains(needs.*.result, 'skipped'))
+        run: exit 1

@@ -7,7 +7,7 @@ source of truth.
 | Contract | Namespace | Owner |
 | --- | --- | --- |
 | [Package and distributions](package.md) | `PKG` | PyPI metadata, artifacts, and installation |
-| [Dependencies](dependencies.md) | `DEP` | Direct pins, locks, audit, and snapshots |
+| [Dependencies](dependencies.md) | `DEP` | Dependency groups, `uv.lock`, audit, and updates |
 | [CI and releases](ci_releases.md) | `CIR` | Automation topology and publication |
 | [Security](security.md) | `SEC` | Authentication, mux isolation, and cleanup |
 | [Public API](api.md) | `API` | Imports, types, errors, and ownership objects |

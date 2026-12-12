@@ -1,7 +1,13 @@
 # Copyright (c) 2026 kogeler
 # SPDX-License-Identifier: MIT
 
-"""Validate four native pip-compile input/lock pairs and the isolated resolver."""
+"""Validate uv dependency groups, the universal lock, and the hash-pinned uv.
+
+uv itself decides whether ``uv.lock`` satisfies ``pyproject.toml``
+(``make lock-check``). This helper only enforces the ownership shape that uv
+does not: empty runtime metadata, four disjoint lower-bounded maintainer
+groups, a lock that contains only hashed PyPI wheels, and one exact uv pin.
+"""
 
 from __future__ import annotations
 
@@ -10,32 +16,21 @@ import re
 import sys
 import tomllib
 from pathlib import Path
-from urllib.parse import quote
 
 ROOT = Path(__file__).resolve().parents[1]
-LOCK_DEFINITIONS = (
-    ("dev", "requirements-dev.txt"),
-    ("test", "requirements-test.txt"),
-    ("package", "requirements-package.txt"),
-    ("docs", "requirements-docs.txt"),
-)
-LOCKS = tuple(filename for _group, filename in LOCK_DEFINITIONS)
-BOOTSTRAP_PACKAGES = {
-    "build",
-    "click",
-    "packaging",
-    "pip",
-    "pip-tools",
-    "pyproject-hooks",
-    "setuptools",
-    "wheel",
-}
-PIN = re.compile(r"^([A-Za-z0-9][A-Za-z0-9._-]*)==([^\s;\\]+)\s+\\$")
-HASH = re.compile(r"^--hash=sha256:([0-9a-f]{64})(?:\s+\\)?$")
-DIRECT = re.compile(
+LOCK = "uv.lock"
+UV_REQUIREMENTS = Path("tools/uv/requirements.txt")
+GROUPS = ("dev", "test", "package", "docs")
+PACKAGE_TOOLS = frozenset({"build", "setuptools", "wheel"})
+PROJECT = "ssh-wrapper"
+REGISTRY = "https://pypi.org/simple"
+LOWER_BOUND = re.compile(
     r"^([A-Za-z0-9][A-Za-z0-9._-]*)"
-    r"(?:\[[A-Za-z0-9._-]+(?:,[A-Za-z0-9._-]+)*\])?==([0-9][A-Za-z0-9.!+_-]*)$"
+    r"(?:\[[A-Za-z0-9._-]+(?:,[A-Za-z0-9._-]+)*\])?>=([0-9][A-Za-z0-9.!+_-]*)$"
 )
+UV_PIN = re.compile(r"^uv==([0-9][A-Za-z0-9.!+_-]*) \\$")
+UV_HASH = re.compile(r"^    --hash=sha256:([0-9a-f]{64})(?: \\)?$")
+SHA256 = re.compile(r"^sha256:[0-9a-f]{64}$")
 
 
 class PolicyError(ValueError):
@@ -47,242 +42,166 @@ def normalize(name: str) -> str:
     return re.sub(r"[-_.]+", "-", name).casefold()
 
 
-def project_table(path: Path) -> dict[str, object]:
-    """Load the root PEP 621 project table."""
+def _load_toml(path: Path) -> dict[str, object]:
     try:
-        value = tomllib.loads(path.read_text(encoding="utf-8")).get("project")
-    except (OSError, tomllib.TOMLDecodeError) as error:
-        raise PolicyError(f"cannot read {path}: {error}") from error
-    if not isinstance(value, dict):
-        raise PolicyError(f"{path}: missing [project] table")
-    return value
+        return tomllib.loads(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeError, tomllib.TOMLDecodeError) as error:
+        raise PolicyError(f"cannot read {path.name}: {error}") from error
 
 
-def resolver_bootstrap(root: Path) -> dict[str, str]:
-    """Read exact resolver bootstrap pins from their sole source owner."""
-    path = root / "pyproject.toml"
-    try:
-        document = tomllib.loads(path.read_text(encoding="utf-8"))
-        requirements = document["dependency-groups"]["resolver-bootstrap"]
-    except (OSError, KeyError, TypeError, tomllib.TOMLDecodeError) as error:
-        raise PolicyError(
-            f"cannot read resolver bootstrap metadata: {error}"
-        ) from error
-    result = direct_requirements(
-        requirements,
-        source="pyproject.toml [dependency-groups].resolver-bootstrap",
-    )
-    if set(result) != BOOTSTRAP_PACKAGES:
-        raise PolicyError(
-            "resolver bootstrap must contain exactly: "
-            + ", ".join(sorted(BOOTSTRAP_PACKAGES))
-        )
-    return result
-
-
-def validate_resolver_bootstrap(root: Path) -> dict[str, str]:
-    """Require bootstrap overlaps to equal the versions already frozen in locks."""
-    bootstrap = resolver_bootstrap(root)
-    locked: dict[str, set[str]] = {}
-    for filename in LOCKS:
-        for name, version in read_lock(root / filename).items():
-            locked.setdefault(name, set()).add(version)
-    missing = sorted((set(bootstrap) - {"pip-tools"}) - set(locked))
-    if missing:
-        raise PolicyError(
-            "resolver bootstrap packages are absent from audience locks: "
-            + ", ".join(missing)
-        )
-    mismatched = sorted(
-        name
-        for name, version in bootstrap.items()
-        if name in locked and locked[name] != {version}
-    )
-    if mismatched:
-        raise PolicyError(
-            "resolver bootstrap versions differ from audience locks: "
-            + ", ".join(mismatched)
-        )
-    return bootstrap
-
-
-def direct_requirements(value: object, *, source: str) -> dict[str, str]:
-    """Parse one non-empty array of exact direct dependency pins."""
-    if (
-        not isinstance(value, list)
-        or not value
-        or not all(isinstance(item, str) for item in value)
-    ):
-        raise PolicyError(
-            f"{source}: dependencies must be a non-empty array of strings"
-        )
-    result: dict[str, str] = {}
-    for requirement in value:
-        match = DIRECT.fullmatch(requirement)
-        if match is None:
-            raise PolicyError(
-                f"{source}: dependency is not one exact pin: {requirement}"
-            )
-        name = normalize(match.group(1))
-        if name in result:
-            raise PolicyError(f"{source}: duplicate direct dependency: {name}")
-        result[name] = match.group(2)
-    return result
-
-
-def read_lock(path: Path) -> dict[str, str]:
-    """Parse one generated hash lock and reject unsupported syntax."""
-    try:
-        content = path.read_text(encoding="utf-8")
-    except OSError as error:
-        raise PolicyError(f"cannot read {path}: {error}") from error
-    if "autogenerated by pip-compile" not in content:
-        raise PolicyError(f"{path}: missing pip-compile header")
-
-    pins: dict[str, str] = {}
-    current: tuple[str, str] | None = None
-    hashes: set[str] = set()
-
-    def finish() -> None:
-        nonlocal current, hashes
-        if current is None:
-            return
-        name, version = current
-        if not hashes:
-            raise PolicyError(f"{path}: {name}=={version} has no SHA-256 hash")
-        pins[name] = version
-        current = None
-        hashes = set()
-
-    for line_number, line in enumerate(content.splitlines(), start=1):
-        stripped = line.strip()
-        if not stripped or stripped.startswith("#"):
-            continue
-        if line[:1].isspace():
-            match = HASH.fullmatch(stripped)
-            if match is None or current is None:
-                raise PolicyError(f"{path}:{line_number}: unsupported continuation")
-            if match.group(1) in hashes:
-                raise PolicyError(f"{path}:{line_number}: duplicate SHA-256 hash")
-            hashes.add(match.group(1))
-            continue
-        finish()
-        match = PIN.fullmatch(line)
-        if match is None:
-            raise PolicyError(f"{path}:{line_number}: unsupported lock entry")
-        name = normalize(match.group(1))
-        if name in pins:
-            raise PolicyError(f"{path}:{line_number}: duplicate package pin: {name}")
-        current = (name, match.group(2))
-    finish()
-    if not pins:
-        raise PolicyError(f"{path}: lock contains no pins")
-    return pins
-
-
-def read_input(path: Path) -> dict[str, str]:
-    """Read a non-empty audience input containing only exact pins and comments."""
-    try:
-        lines = path.read_text(encoding="utf-8").splitlines()
-    except OSError as error:
-        raise PolicyError(f"cannot read {path}: {error}") from error
-    return direct_requirements(
-        [
-            line.strip()
-            for line in lines
-            if line.strip() and not line.lstrip().startswith("#")
-        ],
-        source=str(path),
-    )
-
-
-def lock_body(path: Path) -> str:
-    """Return lock content without the interpreter-dependent generated header."""
-    try:
-        lines = path.read_text(encoding="utf-8").splitlines(keepends=True)
-    except OSError as error:
-        raise PolicyError(f"cannot read {path}: {error}") from error
-    for index, line in enumerate(lines):
-        if PIN.fullmatch(line.rstrip("\n")) is not None:
-            return "".join(lines[index:])
-    raise PolicyError(f"{path}: lock contains no pins")
-
-
-def dependency_owners(root: Path) -> dict[str, tuple[dict[str, str], str]]:
-    """Return exact direct pins and GitHub scope for all four audiences."""
-    project = project_table(root / "pyproject.toml")
+def dependency_groups(root: Path) -> dict[str, dict[str, str]]:
+    """Return the lower bound of every direct maintainer tool by group."""
+    document = _load_toml(root / "pyproject.toml")
+    project = document.get("project")
+    if not isinstance(project, dict):
+        raise PolicyError("pyproject.toml: missing [project] table")
     if project.get("dependencies") != []:
         raise PolicyError("pyproject.toml: the runtime dependency array must be empty")
     if "optional-dependencies" in project:
+        raise PolicyError("pyproject.toml: maintainer groups must not be extras")
+    tool = document.get("tool")
+    uv = tool.get("uv") if isinstance(tool, dict) else None
+    if not isinstance(uv, dict) or uv.get("default-groups") != []:
+        raise PolicyError("pyproject.toml: [tool.uv] default-groups must be empty")
+
+    groups = document.get("dependency-groups")
+    if not isinstance(groups, dict) or set(groups) != set(GROUPS):
         raise PolicyError(
-            "pyproject.toml: maintainer audiences must be owned only by requirements-*.in"
+            "pyproject.toml: dependency groups must be exactly " + ", ".join(GROUPS)
         )
-    expected_inputs = {Path(filename).with_suffix(".in").name for filename in LOCKS}
-    if {path.name for path in root.glob("requirements*.in")} != expected_inputs:
-        raise PolicyError("expected exactly four native audience requirements inputs")
-    direct_by_group = {
-        group: read_input((root / filename).with_suffix(".in"))
-        for group, filename in LOCK_DEFINITIONS
-    }
-
-    memberships: dict[str, list[tuple[str, str]]] = {}
-    for group, direct in direct_by_group.items():
-        for name, version in direct.items():
-            memberships.setdefault(name, []).append((group, version))
-    overlaps = {
-        name: entries for name, entries in memberships.items() if len(entries) > 1
-    }
-    if overlaps:
+    result: dict[str, dict[str, str]] = {}
+    owners: dict[str, str] = {}
+    for group in GROUPS:
+        requirements = groups[group]
+        if (
+            not isinstance(requirements, list)
+            or not requirements
+            or not all(isinstance(item, str) for item in requirements)
+        ):
+            raise PolicyError(f"group {group}: must be a non-empty array of strings")
+        bounds: dict[str, str] = {}
+        for requirement in requirements:
+            match = LOWER_BOUND.fullmatch(requirement)
+            if match is None:
+                raise PolicyError(
+                    f"group {group}: requirement is not one lower bound: {requirement}"
+                )
+            name = normalize(match.group(1))
+            if name in owners:
+                raise PolicyError(
+                    f"groups must be disjoint: {name} is in {owners[name]} and {group}"
+                )
+            owners[name] = group
+            bounds[name] = match.group(2)
+        result[group] = bounds
+    if set(result["package"]) != PACKAGE_TOOLS:
         raise PolicyError(
-            "direct dependency audiences must be disjoint: "
-            + ", ".join(sorted(overlaps))
+            "group package: must contain exactly " + ", ".join(sorted(PACKAGE_TOOLS))
         )
-
-    return {
-        filename: (direct_by_group[group], "development")
-        for group, filename in LOCK_DEFINITIONS
-    }
+    if "mypy" not in result["dev"]:
+        raise PolicyError("group dev: installed-package smoke requires mypy")
+    return result
 
 
-def build_manifests(root: Path) -> dict[str, dict[str, object]]:
-    """Validate all locks and build deterministic GitHub manifests."""
-    manifests: dict[str, dict[str, object]] = {}
-    for filename, (direct, scope) in dependency_owners(root).items():
-        pins = read_lock(root / filename)
-        missing = sorted(set(direct) - set(pins))
-        if missing:
-            raise PolicyError(f"{filename}: missing direct pins: {', '.join(missing)}")
-        mismatched = sorted(name for name in direct if pins[name] != direct[name])
-        if mismatched:
-            details = ", ".join(
-                f"{name}=={direct[name]} (lock has {pins[name]})" for name in mismatched
-            )
-            raise PolicyError(f"{filename}: direct versions differ: {details}")
-        manifests[filename] = {
-            "name": filename,
-            "file": {"source_location": filename},
-            "resolved": {
-                name: {
-                    "package_url": (
-                        f"pkg:pypi/{quote(name, safe='')}@{quote(version, safe='')}"
-                    ),
-                    "relationship": "direct" if name in direct else "indirect",
-                    "scope": scope,
-                }
-                for name, version in sorted(pins.items())
-            },
-        }
-    return manifests
+def locked_packages(root: Path) -> dict[str, str]:
+    """Return every exact third-party version in the universal lock."""
+    document = _load_toml(root / LOCK)
+    if document.get("version") != 1:
+        raise PolicyError(f"{LOCK}: unsupported lock format version")
+    project = _load_toml(root / "pyproject.toml").get("project")
+    expected_python = (
+        str(project.get("requires-python", "")) if isinstance(project, dict) else ""
+    )
+    if str(document.get("requires-python", "")).replace(" ", "") != (
+        expected_python.replace(" ", "")
+    ):
+        raise PolicyError(f"{LOCK}: requires-python differs from pyproject.toml")
+    entries = document.get("package")
+    if not isinstance(entries, list) or not entries:
+        raise PolicyError(f"{LOCK}: lock contains no packages")
+
+    versions: dict[str, str] = {}
+    found_project = False
+    for entry in entries:
+        if not isinstance(entry, dict) or not isinstance(entry.get("name"), str):
+            raise PolicyError(f"{LOCK}: package entry has an invalid shape")
+        name = normalize(entry["name"])
+        source = entry.get("source")
+        if name == PROJECT:
+            if source not in ({"editable": "."}, {"virtual": "."}):
+                raise PolicyError(f"{LOCK}: {PROJECT} must be this checkout")
+            found_project = True
+            continue
+        if source != {"registry": REGISTRY}:
+            raise PolicyError(f"{LOCK}: {name} is not resolved from PyPI")
+        version = entry.get("version")
+        if not isinstance(version, str) or not version:
+            raise PolicyError(f"{LOCK}: {name} has no exact version")
+        if name in versions:
+            raise PolicyError(f"{LOCK}: {name} is locked at more than one version")
+        wheels = entry.get("wheels")
+        if not isinstance(wheels, list) or not wheels:
+            raise PolicyError(f"{LOCK}: {name}=={version} has no published wheel")
+        artifacts = [*wheels, *([entry["sdist"]] if "sdist" in entry else [])]
+        if not all(
+            isinstance(item, dict) and SHA256.fullmatch(str(item.get("hash", "")))
+            for item in artifacts
+        ):
+            raise PolicyError(f"{LOCK}: {name}=={version} has an unhashed artifact")
+        versions[name] = version
+    if not found_project:
+        raise PolicyError(f"{LOCK}: {PROJECT} itself is missing")
+    return versions
 
 
-def compare_locks(root: Path, candidate_root: Path) -> None:
-    """Compare every resolved pin and hash while ignoring only the header."""
-    build_manifests(root)
-    for filename in LOCKS:
-        candidate = candidate_root / filename
-        read_lock(candidate)
-        if lock_body(root / filename) != lock_body(candidate):
-            raise PolicyError(f"{filename}: regenerated pins or hashes differ")
+def locked_version(root: Path, name: str) -> str:
+    """Return the single exact version that the lock pins for one package."""
+    version = locked_packages(root).get(normalize(name))
+    if version is None:
+        raise PolicyError(f"{LOCK}: {name} is not locked")
+    return version
+
+
+def uv_pin(root: Path) -> str:
+    """Return the exact uv version from its hash-pinned owner file."""
+    path = root / UV_REQUIREMENTS
+    try:
+        lines = path.read_text(encoding="utf-8").splitlines()
+    except (OSError, UnicodeError) as error:
+        raise PolicyError(f"cannot read {UV_REQUIREMENTS}: {error}") from error
+    pins: list[str] = []
+    hashes: set[str] = set()
+    for line in lines:
+        if not line or line.startswith("#"):
+            continue
+        if (match := UV_PIN.fullmatch(line)) is not None:
+            pins.append(match.group(1))
+        elif (match := UV_HASH.fullmatch(line)) is not None and pins:
+            if match.group(1) in hashes:
+                raise PolicyError(f"{UV_REQUIREMENTS}: duplicate SHA-256 hash")
+            hashes.add(match.group(1))
+        else:
+            raise PolicyError(f"{UV_REQUIREMENTS}: unsupported line: {line}")
+    if len(pins) != 1 or not hashes:
+        raise PolicyError(f"{UV_REQUIREMENTS}: expected one hash-pinned uv")
+    return pins[0]
+
+
+def validate(root: Path) -> str:
+    """Validate every owner and return a deterministic summary."""
+    groups = dependency_groups(root)
+    locked = locked_packages(root)
+    missing = sorted(
+        name for bounds in groups.values() for name in bounds if name not in locked
+    )
+    if missing:
+        raise PolicyError(f"{LOCK}: direct tools are not locked: {', '.join(missing)}")
+    version = uv_pin(root)
+    return (
+        "Dependency policy validated: "
+        + ", ".join(f"{group}={len(groups[group])}" for group in GROUPS)
+        + f" direct, {len(locked)} locked, uv=={version}"
+    )
 
 
 def parser() -> argparse.ArgumentParser:
@@ -290,39 +209,16 @@ def parser() -> argparse.ArgumentParser:
     value = argparse.ArgumentParser(description=__doc__)
     value.add_argument("--root", type=Path, default=ROOT)
     commands = value.add_subparsers(dest="command", required=True)
-    commands.add_parser("validate", help="validate dependency owners and locks")
-    commands.add_parser("bootstrap", help="print exact resolver bootstrap requirements")
-    compare = commands.add_parser("compare", help="compare regenerated locks")
-    compare.add_argument("--candidate-root", type=Path, required=True)
+    commands.add_parser("validate", help="validate dependency owners and uv.lock")
     return value
-
-
-def run(arguments: argparse.Namespace) -> None:
-    """Execute a validated dependency-policy command."""
-    root = arguments.root.resolve()
-    if arguments.command == "compare":
-        compare_locks(root, arguments.candidate_root.resolve())
-        print("Regenerated dependency pins and hashes match")
-        return
-    if arguments.command == "bootstrap":
-        for name, version in resolver_bootstrap(root).items():
-            print(f"{name}=={version}")
-        return
-    manifests = build_manifests(root)
-    validate_resolver_bootstrap(root)
-    print(
-        "Dependency locks validated: "
-        + ", ".join(
-            f"{name}={len(data['resolved'])}" for name, data in manifests.items()
-        )
-    )
 
 
 def main() -> int:
     """Run the helper and return its process status."""
+    arguments = parser().parse_args()
     try:
-        run(parser().parse_args())
-    except (OSError, PolicyError) as error:
+        print(validate(arguments.root.resolve()))
+    except PolicyError as error:
         print(f"dependency policy error: {error}", file=sys.stderr)
         return 1
     return 0

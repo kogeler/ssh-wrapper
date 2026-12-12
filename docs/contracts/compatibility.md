@@ -8,8 +8,8 @@
 documentation, dependency resolution, and CI MUST declare and exercise CPython
 3.13 and 3.14. Static analysis MUST target the 3.13 minimum, and runtime source
 MUST parse with its grammar. A different minor MUST fail before installation or
-testing. Lock generation MAY use the documented 3.14 resolver host, but wheel
-resolution MUST cover both supported minors.
+testing. The universal `uv.lock` MUST resolve the complete declared range, so
+both supported minors install the same locked graph without resolving anew.
 
 **Evidence:**
 
@@ -17,6 +17,7 @@ resolution MUST cover both supported minors.
 - [`test_runtime_sources_parse_with_minimum_supported_grammar`](../../tests/test_project_boundary.py) - `tests/test_project_boundary.py::test_runtime_sources_parse_with_minimum_supported_grammar`
 - [`test_public_support_statements_match_package_metadata`](../../tests/test_documentation_contracts.py) - `tests/test_documentation_contracts.py::test_public_support_statements_match_package_metadata`
 - [`test_ci_preserves_quality_python_package_and_openssh_gates`](../../tests/test_ci_policy.py) - `tests/test_ci_policy.py::test_ci_preserves_quality_python_package_and_openssh_gates`
+- [`test_universal_lock_pins_hashed_pypi_wheels`](../../tests/test_dependency_governance.py) - `tests/test_dependency_governance.py::test_universal_lock_pins_hashed_pypi_wheels`
 
 ### `CMP-002` - Every GitHub-hosted job uses Ubuntu 26.04
 

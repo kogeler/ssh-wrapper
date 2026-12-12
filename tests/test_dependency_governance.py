@@ -1,11 +1,12 @@
 # Copyright (c) 2026 kogeler
 # SPDX-License-Identifier: MIT
 
-"""Evidence for exact dependency audiences, snapshots, and audit exceptions."""
+"""Evidence for uv dependency groups, the universal lock, and audit policy."""
 
 from __future__ import annotations
 
 import json
+import os
 import re
 import shutil
 import subprocess
@@ -19,15 +20,11 @@ from tools import dependency_audit, dependency_policy
 
 ROOT = Path(__file__).resolve().parents[1]
 POLICY = ROOT / "tools/dependency_policy.py"
-SNAPSHOT = ROOT / ".github/scripts/dependency_snapshot.py"
 AUDIT = ROOT / "tools/dependency_audit.py"
-LOCKS = (
-    "requirements-dev.txt",
-    "requirements-test.txt",
-    "requirements-package.txt",
-    "requirements-docs.txt",
+UV_REQUIREMENTS = ROOT / "tools/uv/requirements.txt"
+LOWER_BOUND = re.compile(
+    r"^[A-Za-z0-9][A-Za-z0-9._-]*(?:\[[A-Za-z0-9._,-]+\])?>=[0-9][^\s;,<=]*$"
 )
-EXACT = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*(?:\[[A-Za-z0-9._,-]+\])?==[^\s;]+$")
 
 
 def run(*arguments: object) -> subprocess.CompletedProcess[str]:
@@ -36,351 +33,462 @@ def run(*arguments: object) -> subprocess.CompletedProcess[str]:
         check=False,
         capture_output=True,
         text=True,
+        env={**os.environ, "GITHUB_ACTIONS": "false"},
     )
 
 
-def copy_inputs(destination: Path) -> None:
-    shutil.copy2(ROOT / "pyproject.toml", destination / "pyproject.toml")
-    for name in LOCKS:
+def copy_owners(destination: Path) -> None:
+    for name in ("pyproject.toml", "uv.lock", "tools/uv/requirements.txt"):
+        (destination / name).parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(ROOT / name, destination / name)
-        input_path = Path(name).with_suffix(".in")
-        shutil.copy2(ROOT / input_path, destination / input_path)
 
 
-def test_direct_dependencies_are_exact_and_scoped() -> None:
+def replace(path: Path, old: str, new: str) -> None:
+    content = path.read_text(encoding="utf-8")
+    assert old in content, old
+    path.write_text(content.replace(old, new, 1), encoding="utf-8")
+
+
+def test_dependency_groups_are_lower_bounded_disjoint_and_scoped() -> None:
     document = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))
     project = document["project"]
 
     assert project["dependencies"] == []
     assert "optional-dependencies" not in project
-    groups = {
-        audience: [
-            line
-            for line in (ROOT / lock)
-            .with_suffix(".in")
-            .read_text(encoding="utf-8")
-            .splitlines()
-            if line and not line.startswith("#")
-        ]
-        for audience, lock in dependency_policy.LOCK_DEFINITIONS
-    }
+    assert "resolver-bootstrap" not in document["dependency-groups"]
+    assert document["build-system"]["requires"] == ["setuptools>=84"]
+    assert document["tool"]["uv"]["default-groups"] == []
+    groups = document["dependency-groups"]
     assert set(groups) == {"dev", "test", "package", "docs"}
     assert all(
-        group and all(EXACT.fullmatch(item) for item in group)
-        for group in groups.values()
+        items and all(LOWER_BOUND.fullmatch(item) for item in items)
+        for items in groups.values()
     )
-    memberships: dict[str, set[str]] = {}
-    for group, requirements in groups.items():
-        for requirement in requirements:
-            name, _, _version = requirement.partition("==")
-            normalized = name.partition("[")[0].replace("_", "-").lower()
-            memberships.setdefault(normalized, set()).add(group)
-    overlaps = {
-        name: audiences for name, audiences in memberships.items() if len(audiences) > 1
+    names = {
+        group: {re.split(r"[\[>]", item, maxsplit=1)[0] for item in items}
+        for group, items in groups.items()
     }
-    assert overlaps == {}
-    assert {requirement.partition("==")[0] for requirement in groups["package"]} == {
-        "build",
-        "setuptools",
-        "wheel",
-    }
-    assert any(item.startswith("mypy==") for item in groups["dev"])
-    assert all("mypy" not in item for item in groups["package"])
-    assert all("pip-licenses" not in item for item in groups["dev"])
-    assert not (ROOT / "requirements-lint.txt").exists()
+    assert sum(len(items) for items in names.values()) == len(
+        set().union(*names.values())
+    )
+    assert names["package"] == {"build", "setuptools", "wheel"}
+    assert "mypy" in names["dev"] and "mypy" not in names["package"]
+    assert not tuple(ROOT.glob("requirements*.in"))
+    assert not tuple(ROOT.glob("requirements*.txt"))
     assert not (ROOT / "tools/lint/pyproject.toml").exists()
 
-    bootstrap = document["dependency-groups"]["resolver-bootstrap"]
-    assert bootstrap and all(EXACT.fullmatch(item) for item in bootstrap)
-    assert document["build-system"]["requires"] == ["setuptools>=84"]
-    completed = run(POLICY, "bootstrap")
+    completed = run(POLICY, "validate")
     assert completed.returncode == 0, completed.stderr
-    assert completed.stdout.splitlines() == [
-        requirement.partition("[")[0] if "[" in requirement else requirement
-        for requirement in bootstrap
-    ]
-    assert dependency_policy.validate_resolver_bootstrap(ROOT) == {
-        requirement.partition("==")[0]: requirement.partition("==")[2]
-        for requirement in bootstrap
-    }
-    makefile = (ROOT / "Makefile").read_text(encoding="utf-8")
-    assert "LOCK_BOOTSTRAP" not in makefile
-    assert "tools/dependency_policy.py bootstrap" in makefile
-    bootstrap_recipe = makefile.split("$(DEPS_LOCK_STAMP):", 1)[1].split(
-        "venv-lock:", 1
-    )[0]
-    assert "--no-deps --only-binary=:all:" in bootstrap_recipe
-    assert "--extra=" not in makefile
-    freeze_recipe = makefile.split("freeze-check:", 1)[1].split(
-        "lock-platform-check:", 1
-    )[0]
-    assert 'cp -- $(LOCKS) "$$temporary/"' in freeze_recipe
-    lock_recipe = makefile.split("\nlock:", 1)[1].split("\nrefresh-dependencies:", 1)[0]
-    assert lock_recipe.rstrip().endswith("@$(MAKE) dependency-validate")
-
-
-@pytest.mark.parametrize("lock_state", ("stale", "missing"))
-def test_resolver_bootstrap_is_available_before_lock_regeneration(
-    tmp_path: Path, lock_state: str
-) -> None:
-    copy_inputs(tmp_path)
-    project = tmp_path / "pyproject.toml"
-    bootstrap = dependency_policy.resolver_bootstrap(tmp_path)
-    project.write_text(
-        project.read_text(encoding="utf-8").replace(
-            f'"build=={bootstrap["build"]}"', '"build==0.0.1"'
-        ),
-        encoding="utf-8",
+    assert completed.stdout.startswith(
+        "Dependency policy validated: dev=4, test=3, package=3, docs=1 direct"
     )
-    bootstrap["build"] = "0.0.1"
-    if lock_state == "missing":
-        for name in LOCKS:
-            (tmp_path / name).unlink()
-
-    completed = run(POLICY, "--root", tmp_path, "bootstrap")
-    assert completed.returncode == 0, completed.stderr
-    assert completed.stdout.splitlines() == [
-        f"{name}=={version}" for name, version in bootstrap.items()
-    ]
-
-    rejected = run(POLICY, "--root", tmp_path, "validate")
-    assert rejected.returncode == 1
-    assert (
-        "resolver bootstrap versions differ from audience locks"
-        if lock_state == "stale"
-        else "cannot read"
-    ) in rejected.stderr
 
 
 @pytest.mark.parametrize(
-    "requirement", ("build>=1", "build==1.*", "unexpected==1", "pip==1")
-)
-def test_resolver_bootstrap_rejects_invalid_source_without_locks(
-    tmp_path: Path, requirement: str
-) -> None:
-    project = tmp_path / "pyproject.toml"
-    bootstrap = dependency_policy.resolver_bootstrap(ROOT)
-    project.write_text(
-        (ROOT / "pyproject.toml")
-        .read_text(encoding="utf-8")
-        .replace(f'"build=={bootstrap["build"]}"', f'"{requirement}"'),
-        encoding="utf-8",
-    )
-    completed = run(POLICY, "--root", tmp_path, "bootstrap")
-    assert completed.returncode == 1
-    assert completed.stdout == ""
-    assert "dependency policy error" in completed.stderr
-
-
-@pytest.mark.parametrize(
-    "content",
+    ("old", "new", "message"),
     (
-        "",
-        "ruff>=1",
-        "ruff==1.*",
-        "-r requirements.in",
-        "ruff==1; python_version >= '3'",
-        "ruff==1\nRuff==1",
+        ('"ruff>=', '"ruff==', "is not one lower bound"),
+        ('"pytest>=9.2"', '"pytest>=9.2,<10"', "is not one lower bound"),
+        ('"wheel>=0.48"', "\"wheel>=0.48; python_version >= '3'\"", "lower bound"),
+        ('"wheel>=0.48",', '"wheel>=0.48",\n    "ruff>=0.1",', "must be disjoint"),
+        ('"build>=1.6.1",\n', "", "must contain exactly"),
+        ("dependencies = []", 'dependencies = ["ruff>=0.1"]', "must be empty"),
+        ("default-groups = []", 'default-groups = ["dev"]', "default-groups"),
+        ('docs = ["mkdocs-material', 'lint = ["mkdocs-material', "exactly dev"),
+        (
+            "dependencies = []",
+            'dependencies = []\noptional-dependencies = { dev = ["ruff>=0.1"] }',
+            "must not be extras",
+        ),
     ),
 )
-def test_native_inputs_reject_nonexact_or_ambiguous_requirements(
-    tmp_path: Path, content: str
+def test_dependency_policy_rejects_invalid_group_ownership(
+    tmp_path: Path, old: str, new: str, message: str
 ) -> None:
-    copy_inputs(tmp_path)
-    (tmp_path / "requirements-dev.in").write_text(content, encoding="utf-8")
+    copy_owners(tmp_path)
+    replace(tmp_path / "pyproject.toml", old, new)
+
     completed = run(POLICY, "--root", tmp_path, "validate")
+
     assert completed.returncode == 1
+    assert message in completed.stderr
 
 
-def test_native_inputs_reject_duplicate_owners_and_extra_audiences(
+def test_universal_lock_pins_hashed_pypi_wheels() -> None:
+    lock = tomllib.loads((ROOT / "uv.lock").read_text(encoding="utf-8"))
+    project = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))
+
+    assert lock["version"] == 1
+    assert (
+        lock["requires-python"].replace(" ", "")
+        == (project["project"]["requires-python"])
+    )
+    entries = {entry["name"]: entry for entry in lock["package"]}
+    assert entries["ssh-wrapper"]["source"] == {"editable": "."}
+    # The dynamic project version lives only in .version, never in the lock.
+    assert "version" not in entries["ssh-wrapper"]
+    third_party = [entry for name, entry in entries.items() if name != "ssh-wrapper"]
+    assert third_party
+    for entry in third_party:
+        assert entry["source"] == {"registry": "https://pypi.org/simple"}
+        assert entry["wheels"]
+        for artifact in [*entry["wheels"], entry.get("sdist", entry["wheels"][0])]:
+            assert re.fullmatch(r"sha256:[0-9a-f]{64}", artifact["hash"])
+    locked = dependency_policy.locked_packages(ROOT)
+    for items in project["dependency-groups"].values():
+        for item in items:
+            assert dependency_policy.normalize(re.split(r"[\[>]", item)[0]) in locked
+    assert (
+        dependency_policy.locked_version(ROOT, "setuptools")
+        == (entries["setuptools"]["version"])
+    )
+
+
+@pytest.mark.parametrize(
+    ("old", "new", "message"),
+    (
+        ('hash = "sha256:', 'hash = "md5:', "unhashed artifact"),
+        (
+            'source = { registry = "https://pypi.org/simple" }',
+            'source = { registry = "https://example.invalid/simple" }',
+            "is not resolved from PyPI",
+        ),
+        ('requires-python = ">=3.13, <3.15"', 'requires-python = ">=3.12"', "differs"),
+        ('source = { editable = "." }', 'source = { path = "." }', "this checkout"),
+    ),
+)
+def test_lock_validation_rejects_unhashed_or_foreign_entries(
+    tmp_path: Path, old: str, new: str, message: str
+) -> None:
+    copy_owners(tmp_path)
+    replace(tmp_path / "uv.lock", old, new)
+
+    completed = run(POLICY, "--root", tmp_path, "validate")
+
+    assert completed.returncode == 1
+    assert message in completed.stderr
+
+
+def test_lock_validation_rejects_sdist_only_and_forked_versions(
     tmp_path: Path,
 ) -> None:
-    copy_inputs(tmp_path)
-    development = tmp_path / "requirements-dev.in"
-    development.write_text("pytest==9.1.1\n", encoding="utf-8")
-    completed = run(POLICY, "--root", tmp_path, "validate")
-    assert completed.returncode == 1 and "must be disjoint" in completed.stderr
-    shutil.copy2(ROOT / "requirements-dev.in", development)
-    (tmp_path / "requirements.in").write_text("example==1\n", encoding="utf-8")
-    completed = run(POLICY, "--root", tmp_path, "validate")
-    assert completed.returncode == 1 and "exactly four" in completed.stderr
-
-
-def test_all_committed_locks_are_nonempty_pip_compile_hash_locks() -> None:
-    assert {path.name for path in ROOT.glob("requirements*.txt")} == set(LOCKS)
-    for name in LOCKS:
-        content = (ROOT / name).read_text(encoding="utf-8")
-        assert "autogenerated by pip-compile with Python 3.14" in content
-        pins = [
-            line
-            for line in content.splitlines()
-            if line and not line[0].isspace() and not line.startswith("#")
-        ]
-        assert pins
-        assert all(line.endswith(" \\") for line in pins)
-        assert content.count("--hash=sha256:") >= len(pins)
-
-
-def test_snapshot_is_deterministic_and_contains_every_audience(tmp_path: Path) -> None:
-    first = tmp_path / "first.json"
-    second = tmp_path / "second.json"
-    for output in (first, second):
-        completed = run(SNAPSHOT, "--output", output)
-        assert completed.returncode == 0, completed.stderr
-    assert first.read_bytes() == second.read_bytes()
-    manifests = json.loads(first.read_text(encoding="utf-8"))["manifests"]
-    assert set(manifests) == set(LOCKS)
-    assert (
-        manifests["requirements-dev.txt"]["resolved"]["ruff"]["relationship"]
-        == "direct"
-    )
-    assert (
-        manifests["requirements-test.txt"]["resolved"]["pytest"]["relationship"]
-        == "direct"
-    )
-    assert (
-        manifests["requirements-package.txt"]["resolved"]["build"]["relationship"]
-        == "direct"
-    )
-    assert (
-        manifests["requirements-docs.txt"]["resolved"]["mkdocs-material"][
-            "relationship"
-        ]
-        == "direct"
-    )
-    for manifest in manifests.values():
-        assert manifest["resolved"]
-        assert {item["scope"] for item in manifest["resolved"].values()} == {
-            "development"
-        }
-
-
-def test_snapshot_rejects_hashless_and_version_drifted_inputs(tmp_path: Path) -> None:
-    copy_inputs(tmp_path)
-    lock = tmp_path / "requirements-dev.txt"
+    copy_owners(tmp_path)
+    lock = tmp_path / "uv.lock"
     content = lock.read_text(encoding="utf-8")
-    lock.write_text(
-        re.sub(
-            r"(ruff==[^\n]+\\\n)(?:[ \t]+--hash=sha256:[0-9a-f]{64}(?: \\)?\n)+",
-            r"\1",
-            content,
-            count=1,
+    sdist_only = re.sub(
+        r'(name = "wheel"\n(?:.*\n)*?)wheels = \[\n(?:    .*\n)+\]\n',
+        r"\1",
+        content,
+        count=1,
+    )
+    assert sdist_only != content
+    lock.write_text(sdist_only, encoding="utf-8")
+    completed = run(POLICY, "--root", tmp_path, "validate")
+    assert completed.returncode == 1
+    assert "wheel==" in completed.stderr and "no published wheel" in completed.stderr
+
+    entry = re.search(r'\[\[package\]\]\nname = "wheel"\n(?:.+\n)+', content)
+    assert entry is not None
+    lock.write_text(content + "\n" + entry.group(), encoding="utf-8")
+    completed = run(POLICY, "--root", tmp_path, "validate")
+    assert completed.returncode == 1
+    assert "more than one version" in completed.stderr
+
+
+def test_uv_pin_is_one_exact_hashed_requirement(tmp_path: Path) -> None:
+    pins = [
+        line
+        for line in UV_REQUIREMENTS.read_text(encoding="utf-8").splitlines()
+        if line and not line.startswith(("#", " "))
+    ]
+    assert len(pins) == 1 and re.fullmatch(r"uv==[0-9][^\s]* \\", pins[0])
+    assert dependency_policy.uv_pin(ROOT) == pins[0].split("==")[1].split()[0]
+
+    copy_owners(tmp_path)
+    requirements = tmp_path / "tools/uv/requirements.txt"
+    original = requirements.read_text(encoding="utf-8")
+    for tampered in (
+        re.sub(r"(?m)^    --hash=.*\n", "", original).replace(" \\\n", "\n"),
+        original.replace("uv==", "uv>="),
+        original + "ruff==0.1.0 \\\n    --hash=sha256:" + "0" * 64 + "\n",
+    ):
+        requirements.write_text(tampered, encoding="utf-8")
+        completed = run(POLICY, "--root", tmp_path, "validate")
+        assert completed.returncode == 1
+        assert "tools/uv/requirements.txt" in completed.stderr
+
+
+def test_make_installs_every_environment_from_the_locked_graph() -> None:
+    makefile = (ROOT / "Makefile").read_text(encoding="utf-8")
+
+    assert "UV_REQUIREMENTS := tools/uv/requirements.txt" in makefile
+    uv_recipe = makefile.split("$(UV_STAMP): $(UV_REQUIREMENTS)", 1)[1].split(
+        "\nvenv-uv:", 1
+    )[0]
+    assert "--require-hashes" in uv_recipe
+    assert "--only-binary=:all: --no-deps" in uv_recipe
+    assert "UV_SYNC = $(UV) sync --quiet --locked --no-build" in makefile
+    assert "export UV_PYTHON := $(shell $(PY) -I -c" in makefile
+    assert "export UV_PYTHON_DOWNLOADS := never" in makefile
+    assert "export UV_PYTHON_PREFERENCE := only-system" in makefile
+    for group in ("dev", "test", "package", "docs"):
+        assert (
+            f"venv-{group}: venv-uv ##" in makefile
+            and f"$(UV_SYNC) --only-group {group}\n" in makefile
+        )
+    for retired in ("pip-compile", "piptools", "requirements-", "resolver-bootstrap"):
+        assert retired not in makefile
+    assert "--editable" not in makefile
+
+
+def test_lock_targets_rewrite_only_on_request_and_validate_ownership() -> None:
+    makefile = (ROOT / "Makefile").read_text(encoding="utf-8")
+
+    assert re.search(
+        r"^lock-check: venv-uv ##[^\n]*\n\t@\$\(UV\) lock --quiet --check$",
+        makefile,
+        re.MULTILINE,
+    )
+    for target, command in (
+        ("lock", "$(UV) lock --quiet\n"),
+        ("refresh-dependencies", "$(UV) lock --quiet --upgrade\n"),
+    ):
+        recipe = makefile.split(f"\n{target}: venv-uv", 1)[1].split("\n\n", 1)[0]
+        assert command in recipe + "\n"
+        assert recipe.rstrip().endswith(
+            "@$(MAKE) --no-print-directory dependency-validate"
+        )
+    policy = re.search(r"^policy: ([^#\n]+)", makefile, re.MULTILINE)
+    assert policy is not None and policy.group(1).split() == [
+        "lock-check",
+        "validate-actions",
+    ]
+
+
+def test_dependency_graph_is_read_natively_from_the_lock() -> None:
+    workflows = "\n".join(
+        path.read_text(encoding="utf-8")
+        for path in sorted((ROOT / ".github/workflows").glob("*.yml"))
+    )
+    makefile = (ROOT / "Makefile").read_text(encoding="utf-8")
+
+    assert (ROOT / "uv.lock").is_file()
+    assert not (ROOT / ".github/scripts/dependency_snapshot.py").exists()
+    assert not (ROOT / ".github/workflows/dependency-submission.yml").exists()
+    assert "dependency-graph/snapshots" not in workflows
+    assert not re.search(r"^dependency-snapshot:", makefile, re.MULTILINE)
+
+
+def write_report(path: Path, version: str, vulnerabilities: list[str]) -> Path:
+    path.write_text(
+        json.dumps(
+            {
+                "dependencies": [
+                    {
+                        "name": "Example_Pkg",
+                        "version": version,
+                        "vulns": [{"id": item} for item in vulnerabilities],
+                    }
+                ]
+            }
         ),
         encoding="utf-8",
     )
-    hashless = run(SNAPSHOT, "--root", tmp_path, "--output", tmp_path / "snapshot.json")
-    assert hashless.returncode == 1
-    assert "has no SHA-256 hash" in hashless.stderr
-
-    shutil.copy2(ROOT / "requirements-dev.txt", lock)
-    source = tmp_path / "requirements-dev.in"
-    source.write_text(
-        re.sub(r"ruff==[^\n]+", "ruff==0.0.1", source.read_text(encoding="utf-8")),
-        encoding="utf-8",
-    )
-    drift = run(SNAPSHOT, "--root", tmp_path, "--output", tmp_path / "snapshot.json")
-    assert drift.returncode == 1
-    assert "direct versions differ" in drift.stderr
+    return path
 
 
-def test_regenerated_lock_comparison_ignores_only_the_header(tmp_path: Path) -> None:
-    for name in LOCKS:
-        shutil.copy2(ROOT / name, tmp_path / name)
-    development = tmp_path / "requirements-dev.txt"
-    development.write_text(
-        re.sub(
-            r"autogenerated by pip-compile with Python [^\n]+",
-            "autogenerated by pip-compile with Python 9.99",
-            development.read_text(encoding="utf-8"),
-            count=1,
-        ),
-        encoding="utf-8",
-    )
-    accepted = run(POLICY, "compare", "--candidate-root", tmp_path)
-    assert accepted.returncode == 0, accepted.stderr
-
-    development.write_text(
-        re.sub(
-            r"sha256:[0-9a-f]{64}",
-            "sha256:" + "0" * 64,
-            development.read_text(encoding="utf-8"),
-            count=1,
-        ),
-        encoding="utf-8",
-    )
-    rejected = run(POLICY, "compare", "--candidate-root", tmp_path)
-    assert rejected.returncode == 1
-    assert "regenerated pins or hashes differ" in rejected.stderr
-
-
-def audit_files(
-    tmp_path: Path, report: object, exceptions: object
-) -> tuple[Path, Path]:
-    report_path = tmp_path / "report.json"
-    exception_path = tmp_path / "exceptions.json"
-    report_path.write_text(json.dumps(report), encoding="utf-8")
-    exception_path.write_text(json.dumps(exceptions), encoding="utf-8")
-    return report_path, exception_path
-
-
-def test_audit_accepts_only_the_exact_reviewed_set(tmp_path: Path) -> None:
-    report = {
-        "dependencies": [
-            {"name": "Example_Pkg", "version": "1.2", "vulns": [{"id": "ADV-1"}]}
-        ]
-    }
-    accepted = {
-        "exceptions": [
+def write_exceptions(path: Path, vulnerabilities: list[str]) -> Path:
+    exceptions = (
+        [
             {
                 "package": "example-pkg",
                 "version": "1.2",
-                "vulnerabilities": ["ADV-1"],
+                "vulnerabilities": vulnerabilities,
                 "reason": "Reviewed",
             }
         ]
-    }
-    report_path, exception_path = audit_files(tmp_path, report, accepted)
-    completed = run(AUDIT, "--report", report_path, "--exceptions", exception_path)
+        if vulnerabilities
+        else []
+    )
+    path.write_text(json.dumps({"exceptions": exceptions}), encoding="utf-8")
+    return path
+
+
+def test_audit_accepts_only_the_exact_reviewed_set(tmp_path: Path) -> None:
+    report = write_report(tmp_path / "report.json", "1.2", ["ADV-1"])
+    reviewed = write_exceptions(tmp_path / "reviewed.json", ["ADV-1"])
+    completed = run(AUDIT, "--report", report, "--exceptions", reviewed)
     assert completed.returncode == 0, completed.stderr
+    assert completed.stdout == "Dependency audit accepted 1 exact reviewed findings\n"
 
-    exception_path.write_text('{"exceptions": []}', encoding="utf-8")
-    unexpected = run(AUDIT, "--report", report_path, "--exceptions", exception_path)
+    empty = write_exceptions(tmp_path / "empty.json", [])
+    unexpected = run(AUDIT, "--report", report, "--exceptions", empty)
     assert unexpected.returncode == 1
-    assert "unexpected vulnerabilities" in unexpected.stderr
+    assert "unexpected vulnerabilities:\n- example-pkg==1.2: ADV-1" in (
+        unexpected.stderr
+    )
 
-    clean_path, stale_path = audit_files(tmp_path, {"dependencies": []}, accepted)
-    stale = run(AUDIT, "--report", clean_path, "--exceptions", stale_path)
-    assert stale.returncode == 1
-    assert "stale vulnerability exceptions" in stale.stderr
+    moved = write_report(tmp_path / "moved.json", "1.3", ["ADV-1"])
+    other_version = run(AUDIT, "--report", moved, "--exceptions", reviewed)
+    assert other_version.returncode == 1
+    assert "- example-pkg==1.3: ADV-1" in other_version.stderr
+
+    clean = write_report(tmp_path / "clean.json", "1.2", [])
+    stale = run(AUDIT, "--report", clean, "--exceptions", reviewed)
+    assert stale.returncode == 0, stale.stderr
+    assert (
+        "warning: stale vulnerability exception: example-pkg==1.2: ADV-1"
+        in stale.stderr
+    )
+
+    duplicate = tmp_path / "duplicate.json"
+    duplicate.write_text(
+        json.dumps(
+            {
+                "exceptions": [
+                    {
+                        "package": "example-pkg",
+                        "version": "1.2",
+                        "vulnerabilities": ["ADV-1", "ADV-1"],
+                        "reason": "Reviewed",
+                    }
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    rejected = run(AUDIT, "--report", report, "--exceptions", duplicate)
+    assert rejected.returncode == 1 and "duplicate exception" in rejected.stderr
 
 
-def test_live_audit_includes_locks_and_exact_resolver_bootstrap(
-    monkeypatch: pytest.MonkeyPatch,
+def test_base_relative_audit_reports_inherited_findings_as_warnings(
+    tmp_path: Path,
 ) -> None:
-    commands: list[list[str]] = []
-    bootstrap_lines: list[str] = []
-    expected_bootstrap = run(POLICY, "bootstrap").stdout.splitlines()
+    report = write_report(tmp_path / "report.json", "1.3", ["ADV-1"])
+    base = write_report(tmp_path / "base.json", "1.2", ["ADV-1", "ADV-2"])
+    empty = write_exceptions(tmp_path / "empty.json", [])
 
-    def completed(
-        command: list[str], **_options: object
-    ) -> subprocess.CompletedProcess[str]:
-        commands.append(command)
-        if "--no-deps" in command:
-            requirement = Path(command[command.index("--requirement") + 1])
-            bootstrap_lines.extend(requirement.read_text(encoding="utf-8").splitlines())
+    completed = run(
+        AUDIT, "--report", report, "--base-report", base, "--exceptions", empty
+    )
+
+    assert completed.returncode == 0, completed.stderr
+    assert (
+        "warning: known vulnerability inherited from the base: "
+        "example-pkg==1.3: ADV-1" in completed.stderr
+    )
+    assert completed.stdout == (
+        "Dependency audit accepted 0 exact reviewed findings "
+        "and 1 inherited from the base\n"
+    )
+
+
+def test_base_relative_audit_rejects_introduced_vulnerability(
+    tmp_path: Path,
+) -> None:
+    report = write_report(tmp_path / "report.json", "1.2", ["ADV-1", "ADV-3"])
+    base = write_report(tmp_path / "base.json", "1.2", ["ADV-1"])
+    empty = write_exceptions(tmp_path / "empty.json", [])
+
+    completed = run(
+        AUDIT, "--report", report, "--base-report", base, "--exceptions", empty
+    )
+
+    assert completed.returncode == 1
+    introduced = completed.stderr.split("vulnerabilities introduced by this change")
+    assert len(introduced) == 2
+    assert "- example-pkg==1.2: ADV-3" in introduced[1]
+    assert "ADV-1" not in introduced[1]
+
+
+class FakeTools:
+    """Record audit subprocesses and serve committed base files."""
+
+    def __init__(self, base_files: dict[str, bytes]) -> None:
+        self.base_files = base_files
+        self.commands: list[list[str]] = []
+
+    def __call__(
+        self, command: list[str], **_options: object
+    ) -> subprocess.CompletedProcess[object]:
+        self.commands.append(command)
+        if command[:3] == ["git", "-C", str(ROOT)] and command[3] == "show":
+            name = command[4].split(":", 1)[1]
+            data = self.base_files.get(name)
+            return subprocess.CompletedProcess(command, 0 if data else 128, data or b"")
+        if command[0] == "git":
+            return subprocess.CompletedProcess(command, 0, b"", b"")
+        if command[0] == "uv":
+            return subprocess.CompletedProcess(command, 0, "", "")
         return subprocess.CompletedProcess(
             command, 0, stdout='{"dependencies": []}', stderr=""
         )
 
-    monkeypatch.setattr(dependency_audit.subprocess, "run", completed)
 
-    assert dependency_audit.live_findings() == frozenset()
-    assert len(commands) == len(LOCKS) + 1
-    assert sum("--require-hashes" in command for command in commands) == len(LOCKS)
-    assert sum("--no-deps" in command for command in commands) == 1
-    assert bootstrap_lines == expected_bootstrap
+@pytest.mark.parametrize("comparable", (True, False))
+def test_live_audit_exports_the_universal_lock_and_uv_pin(
+    monkeypatch: pytest.MonkeyPatch, comparable: bool
+) -> None:
+    files = {name: (ROOT / name).read_bytes() for name in dependency_audit.BASE_FILES}
+    if not comparable:
+        files.pop("uv.lock")
+    fake = FakeTools(files)
+    monkeypatch.setattr(dependency_audit.subprocess, "run", fake)
+
+    proposed, base = dependency_audit.live_findings(ROOT, "uv", "a" * 40)
+
+    assert proposed == frozenset()
+    assert base == (frozenset() if comparable else None)
+    exports = [command for command in fake.commands if command[0] == "uv"]
+    audits = [command for command in fake.commands if command[0] == sys.executable]
+    assert len(exports) == (2 if comparable else 1)
+    for export, mode in zip(exports, ("--locked", "--frozen"), strict=False):
+        assert export[export.index("--project") + 2] == mode
+        assert "--all-groups" in export and "--no-emit-project" in export
+        assert export[export.index("--format") + 1] == "pylock.toml"
+    assert len(audits) == 2 * len(exports)
+    assert all("--strict" in command for command in audits)
+    assert sum("--locked" in command for command in audits) == len(exports)
+    pins = [command for command in audits if "--require-hashes" in command]
+    assert len(pins) == len(exports)
+    assert all(
+        command[command.index("--requirement") + 1].endswith(
+            "tools/uv/requirements.txt"
+        )
+        and "--disable-pip" in command
+        for command in pins
+    )
+
+
+def test_live_audit_is_strict_without_a_usable_base(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    fake = FakeTools({})
+    monkeypatch.setattr(dependency_audit.subprocess, "run", fake)
+    exceptions = write_exceptions(tmp_path / "empty.json", [])
+    for base_ref in ("", "0" * 40):
+        dependency_audit.run(
+            dependency_audit.parser().parse_args(
+                ["--uv", "uv", "--exceptions", str(exceptions), "--base-ref", base_ref]
+            )
+        )
+    assert not any(command[0] == "git" for command in fake.commands)
+    assert capsys.readouterr().out == (
+        "Dependency audit accepted 0 exact reviewed findings\n" * 2
+    )
+
+    def missing(
+        command: list[str], **options: object
+    ) -> subprocess.CompletedProcess[object]:
+        if command[:4] == ["git", "-C", str(ROOT), "cat-file"]:
+            return subprocess.CompletedProcess(command, 128, b"", b"")
+        return fake(command, **options)
+
+    monkeypatch.setattr(dependency_audit.subprocess, "run", missing)
+    with pytest.raises(dependency_audit.AuditError, match="is not available"):
+        dependency_audit.live_findings(ROOT, "uv", "b" * 40)
 
     makefile = (ROOT / "Makefile").read_text(encoding="utf-8")
-    assert "tools/dependency_policy.py bootstrap" in makefile
-    assert "audit-raw: venv-dev dependency-validate" in makefile
-    assert "--disable-pip --no-deps" in makefile
+    assert "$(if $(AUDIT_BASE_REF),--base-ref '$(AUDIT_BASE_REF)')" in makefile

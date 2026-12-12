@@ -2,120 +2,126 @@
 
 ## Assertions
 
-### `DEP-001` - Native pip-compile inputs own direct tool dependencies
+### `DEP-001` - Dependency groups own direct tool dependencies
 
-**Contract:** Runtime dependencies MUST remain empty. Exactly four non-empty
-`requirements-{dev,test,package,docs}.in` files MUST own exact direct audience
-pins, without includes, markers, ranges, or duplicate requirements. Their
-same-stem `.txt` locks MUST be native Dependabot pip-compile pairs;
-`pyproject.toml` MUST be excluded from Dependabot's pip manifests and MUST NOT
-publish maintainer extras. Its standard dependency-groups table MUST own the
-exact isolated resolver bootstrap. The build-system requirement MUST express
-backend capability, with the exact build backend pinned in the package input.
-Direct audience dependencies MUST be disjoint. The packaging audience MUST
-contain only the tools needed to create a standard wheel and sdist; installed-package
-type smoke MUST reuse the quality audience's type checker.
+**Contract:** Runtime dependencies MUST remain empty. Root `pyproject.toml`
+MUST declare exactly the standard `dev`, `test`, `package`, and `docs`
+dependency groups, each a non-empty list of lower-bounded requirements without
+exact pins, upper bounds, markers, includes, or duplicates. Direct group
+dependencies MUST be disjoint. No group MAY be installed by default or published
+as a package extra, and no `requirements*.in` or `requirements*.txt` file MAY
+exist. The build-system requirement MUST express backend capability, with the
+exact build backend resolved in the package group. The packaging group MUST
+contain only the tools needed to create a standard wheel and sdist;
+installed-package type smoke MUST reuse the quality group's type checker.
 
 **Evidence:**
 
-- [`test_direct_dependencies_are_exact_and_scoped`](../../tests/test_dependency_governance.py) - `tests/test_dependency_governance.py::test_direct_dependencies_are_exact_and_scoped`
+- [`test_dependency_groups_are_lower_bounded_disjoint_and_scoped`](../../tests/test_dependency_governance.py) - `tests/test_dependency_governance.py::test_dependency_groups_are_lower_bounded_disjoint_and_scoped`
+- [`test_dependency_policy_rejects_invalid_group_ownership`](../../tests/test_dependency_governance.py) - `tests/test_dependency_governance.py::test_dependency_policy_rejects_invalid_group_ownership`
 - [`test_runtime_imports_only_standard_library_or_local_modules`](../../tests/test_project_boundary.py) - `tests/test_project_boundary.py::test_runtime_imports_only_standard_library_or_local_modules`
-- [`test_native_inputs_reject_nonexact_or_ambiguous_requirements`](../../tests/test_dependency_governance.py) - `tests/test_dependency_governance.py::test_native_inputs_reject_nonexact_or_ambiguous_requirements`
-- [`test_native_inputs_reject_duplicate_owners_and_extra_audiences`](../../tests/test_dependency_governance.py) - `tests/test_dependency_governance.py::test_native_inputs_reject_duplicate_owners_and_extra_audiences`
 - [`test_repository_automation_configuration_is_project_local`](../../tests/test_project_policy.py) - `tests/test_project_policy.py::test_repository_automation_configuration_is_project_local`
 
-### `DEP-002` - Exactly four generated hash locks exist
+### `DEP-002` - One universal hash lock exists
 
-**Contract:** `requirements-dev.txt`, `requirements-test.txt`,
-`requirements-package.txt`, and `requirements-docs.txt` MUST be the only Python
-locks. Every lock MUST be non-empty, retain its pip-compile header, and attach
-one or more SHA-256 hashes to every exact pin.
-
-**Evidence:**
-
-- [`test_all_committed_locks_are_nonempty_pip_compile_hash_locks`](../../tests/test_dependency_governance.py) - `tests/test_dependency_governance.py::test_all_committed_locks_are_nonempty_pip_compile_hash_locks`
-
-### `DEP-003` - Audience installation is hash-verified and wheel-only
-
-**Contract:** Supported development environments MUST install their matching
-lock with `--require-hashes --only-binary=:all:` and MUST run `pip check`.
-Resolver bootstrap versions MUST be exact, read from the standard
-`[dependency-groups].resolver-bootstrap` table, isolated from audience
-environments, installed without transitive resolution, and match every
-overlapping frozen audience version.
-Bootstrap export MUST validate its exact source pins without reading existing
-audience locks, so updating an overlapping package does not require the new
-resolver to match the old graph before regeneration. `make lock` and
-`make refresh-dependencies` MUST validate all direct and bootstrap overlaps
-after generating all four locks, and MUST fail on any remaining mismatch.
+**Contract:** `uv.lock` MUST be the only committed Python lock and MUST be
+generated only by uv or Dependabot's native `uv` integration. It MUST cover the
+declared `requires-python` range, resolve every third-party package from PyPI
+to one exact version with at least one published wheel, attach a SHA-256 hash
+to every artifact, and record this checkout without a duplicated version.
 
 **Evidence:**
 
+- [`test_universal_lock_pins_hashed_pypi_wheels`](../../tests/test_dependency_governance.py) - `tests/test_dependency_governance.py::test_universal_lock_pins_hashed_pypi_wheels`
+- [`test_lock_validation_rejects_unhashed_or_foreign_entries`](../../tests/test_dependency_governance.py) - `tests/test_dependency_governance.py::test_lock_validation_rejects_unhashed_or_foreign_entries`
+- [`test_lock_validation_rejects_sdist_only_and_forked_versions`](../../tests/test_dependency_governance.py) - `tests/test_dependency_governance.py::test_lock_validation_rejects_sdist_only_and_forked_versions`
+
+### `DEP-003` - Group installation is locked, hash-verified, and wheel-only
+
+**Contract:** `tools/uv/requirements.txt` MUST be the only owner of one exact,
+hash-pinned uv, installed with `--require-hashes --only-binary=:all: --no-deps`.
+Every other development environment MUST be created with
+`uv sync --locked --no-build --only-group <group>` for exactly the selected `PY`
+interpreter, without uv-managed interpreter downloads, so a stale lock fails
+instead of being rewritten and third-party packages come only from hashed
+published wheels. No environment MAY install this checkout.
+
+**Evidence:**
+
+- [`test_make_installs_every_environment_from_the_locked_graph`](../../tests/test_dependency_governance.py) - `tests/test_dependency_governance.py::test_make_installs_every_environment_from_the_locked_graph`
+- [`test_uv_pin_is_one_exact_hashed_requirement`](../../tests/test_dependency_governance.py) - `tests/test_dependency_governance.py::test_uv_pin_is_one_exact_hashed_requirement`
 - [`test_make_exposes_every_governance_boundary`](../../tests/test_project_policy.py) - `tests/test_project_policy.py::test_make_exposes_every_governance_boundary`
-- [`test_direct_dependencies_are_exact_and_scoped`](../../tests/test_dependency_governance.py) - `tests/test_dependency_governance.py::test_direct_dependencies_are_exact_and_scoped`
-- [`test_resolver_bootstrap_is_available_before_lock_regeneration`](../../tests/test_dependency_governance.py) - `tests/test_dependency_governance.py::test_resolver_bootstrap_is_available_before_lock_regeneration`
-- [`test_resolver_bootstrap_rejects_invalid_source_without_locks`](../../tests/test_dependency_governance.py) - `tests/test_dependency_governance.py::test_resolver_bootstrap_rejects_invalid_source_without_locks`
 
-### `DEP-004` - Jobs install only meaningful tool audiences
+### `DEP-004` - Jobs install only meaningful dependency groups
 
-**Contract:** Linux quality and exact-lock audit MUST use the dev lock;
-compatibility and acceptance MUST use the test lock; distribution construction
-MUST use the package lock plus the dev lock's mypy for installed typing smoke;
-and Pages MUST use the docs lock. Publication jobs MUST reuse the distribution
-artifact and MUST NOT install a build audience or rebuild it.
+**Contract:** Linux quality and audit MUST use the `dev` group; compatibility
+and acceptance MUST use the `test` group; distribution construction MUST use
+the `package` group plus the `dev` group's mypy for installed typing smoke;
+and Pages MUST use the `docs` group. No job MAY restore a pip cache.
+Publication jobs MUST reuse the distribution artifact and MUST NOT install a
+build group or rebuild it.
 
 **Evidence:**
 
 - [`test_ci_preserves_quality_python_package_and_openssh_gates`](../../tests/test_ci_policy.py) - `tests/test_ci_policy.py::test_ci_preserves_quality_python_package_and_openssh_gates`
 
-### `DEP-005` - Lock drift and platform wheels are blocking
+### `DEP-005` - Lock drift is blocking and updates are explicit
 
-**Contract:** Lock generation MUST use one exact isolated resolver.
-`freeze-check` MUST seed temporary outputs from all four committed locks,
-recompile their native inputs without upgrades, and reject any
-pin or hash drift. `lock-platform-check` MUST resolve every lock exclusively
-from supported CPython 3.13 and 3.14 Linux x86_64 and aarch64 wheels.
+**Contract:** `make lock-check` MUST run `uv lock --check` and belong to
+`make policy`; a newly published upstream release alone MUST NOT invalidate a
+committed compatible lock, and no repository code MAY define a second notion
+of lock equivalence. Only `make lock` and `make refresh-dependencies` MAY
+rewrite `uv.lock`, and both MUST finish by validating group ownership, lock
+coverage, and the uv pin.
 
 **Evidence:**
 
+- [`test_lock_targets_rewrite_only_on_request_and_validate_ownership`](../../tests/test_dependency_governance.py) - `tests/test_dependency_governance.py::test_lock_targets_rewrite_only_on_request_and_validate_ownership`
 - [`test_make_exposes_every_governance_boundary`](../../tests/test_project_policy.py) - `tests/test_project_policy.py::test_make_exposes_every_governance_boundary`
-- [`test_regenerated_lock_comparison_ignores_only_the_header`](../../tests/test_dependency_governance.py) - `tests/test_dependency_governance.py::test_regenerated_lock_comparison_ignores_only_the_header`
 
-### `DEP-006` - Vulnerability exceptions equal findings exactly
+### `DEP-006` - Vulnerability audit blames only the change
 
-**Contract:** Every lock and every exact resolver-bootstrap package MUST be
-audited. The observed package, version, and advisory tuples MUST equal the
-reviewed exception set exactly; a new finding, malformed exception, duplicate
-exception, or stale exception MUST fail.
+**Contract:** `make audit` MUST export every locked group with `uv export`,
+audit that export and the hash-pinned uv strictly with pip-audit, and accept
+only exact package, version, and advisory exceptions with a review reason.
+Without a base it MUST fail on every unreviewed finding. With
+`AUDIT_BASE_REF=<commit>` it MUST audit that commit's lock and uv pin the same
+way and fail only for advisories the change introduces; an advisory already
+affecting the same package in the base MUST be reported as a warning. A base
+without a comparable lock MUST fall back to the strict audit. Malformed or
+duplicate exceptions MUST fail; stale exceptions MUST be warnings.
 
 **Evidence:**
 
 - [`test_audit_accepts_only_the_exact_reviewed_set`](../../tests/test_dependency_governance.py) - `tests/test_dependency_governance.py::test_audit_accepts_only_the_exact_reviewed_set`
-- [`test_live_audit_includes_locks_and_exact_resolver_bootstrap`](../../tests/test_dependency_governance.py) - `tests/test_dependency_governance.py::test_live_audit_includes_locks_and_exact_resolver_bootstrap`
+- [`test_base_relative_audit_reports_inherited_findings_as_warnings`](../../tests/test_dependency_governance.py) - `tests/test_dependency_governance.py::test_base_relative_audit_reports_inherited_findings_as_warnings`
+- [`test_base_relative_audit_rejects_introduced_vulnerability`](../../tests/test_dependency_governance.py) - `tests/test_dependency_governance.py::test_base_relative_audit_rejects_introduced_vulnerability`
+- [`test_live_audit_exports_the_universal_lock_and_uv_pin`](../../tests/test_dependency_governance.py) - `tests/test_dependency_governance.py::test_live_audit_exports_the_universal_lock_and_uv_pin`
+- [`test_live_audit_is_strict_without_a_usable_base`](../../tests/test_dependency_governance.py) - `tests/test_dependency_governance.py::test_live_audit_is_strict_without_a_usable_base`
 
-### `DEP-007` - Dependency submission derives all locks offline
+### `DEP-007` - The dependency graph is read natively from the lock
 
-**Contract:** The dependency snapshot helper MUST parse exactly the four
-committed locks without network access, cross-check direct versions against the
-native `.in` owners, reject missing hashes or drift, and emit deterministic
-direct/transitive relationships.
+**Contract:** GitHub's dependency graph, Dependabot alerts, and Dependency
+Review MUST read the root `uv.lock` natively. The repository MUST NOT contain a
+custom dependency snapshot helper, Make target, or submission workflow.
 
 **Evidence:**
 
-- [`test_snapshot_is_deterministic_and_contains_every_audience`](../../tests/test_dependency_governance.py) - `tests/test_dependency_governance.py::test_snapshot_is_deterministic_and_contains_every_audience`
-- [`test_snapshot_rejects_hashless_and_version_drifted_inputs`](../../tests/test_dependency_governance.py) - `tests/test_dependency_governance.py::test_snapshot_rejects_hashless_and_version_drifted_inputs`
+- [`test_dependency_graph_is_read_natively_from_the_lock`](../../tests/test_dependency_governance.py) - `tests/test_dependency_governance.py::test_dependency_graph_is_read_natively_from_the_lock`
+- [`test_dependency_graph_uses_the_native_lock_without_submission`](../../tests/test_ci_policy.py) - `tests/test_ci_policy.py::test_dependency_graph_uses_the_native_lock_without_submission`
 
 ### `DEP-008` - Checkout environments are machine, user, and interpreter scoped
 
-**Contract:** All five persistent Make environments MUST live beneath
-`.venvs/<machine-user-key>/<interpreter>/`. The standard-library selector MUST
-derive an application-specific hash from a valid nonzero OS machine ID and local
-UID, without exposing the raw identity. CPython minors MUST use separate paths.
-Missing or invalid identity MUST fail without a shared fallback. Environment
-recreation and `make clean` MUST leave legacy environments and other machine,
-user, and interpreter environments untouched.
-`make venv-path` MUST expose the same selected environment root without requiring
-a direct helper invocation or exposing the raw machine identity.
+**Contract:** All five persistent Make environments, the four dependency
+groups and uv, MUST live beneath `.venvs/<machine-user-key>/<interpreter>/`.
+The standard-library selector MUST derive an application-specific hash from a
+valid nonzero OS machine ID and local UID, without exposing the raw identity.
+CPython minors MUST use separate paths. Missing or invalid identity MUST fail
+without a shared fallback. Environment recreation and `make clean` MUST leave
+legacy environments and other machine, user, and interpreter environments
+untouched. `make venv-path` MUST expose the same selected environment root
+without requiring a direct helper invocation or exposing the raw machine
+identity.
 
 **Evidence:**
 
@@ -124,3 +130,17 @@ a direct helper invocation or exposing the raw machine identity.
 - [`test_make_scopes_every_environment_and_preserves_other_owners`](../../tests/test_machine.py) - `tests/test_machine.py::test_make_scopes_every_environment_and_preserves_other_owners`
 - [`test_make_rejects_failed_namespace_selection`](../../tests/test_machine.py) - `tests/test_machine.py::test_make_rejects_failed_namespace_selection`
 - [`test_venv_path_is_exposed_through_make`](../../tests/test_project_policy.py) - `tests/test_project_policy.py::test_venv_path_is_exposed_through_make`
+
+### `DEP-009` - Dependabot updates never conflict with each other
+
+**Contract:** Dependabot MUST use the native `uv` ecosystem for the complete
+graph, including transitive packages, with `increase-if-necessary`; the `pip`
+ecosystem only for `tools/uv`; and the `github-actions` ecosystem for workflow
+pins. Every ecosystem MUST allow at most one open version update, rebase it
+automatically, and apply a seven-day cooldown to version updates. The `uv` and
+`github-actions` ecosystems MUST group all version updates and, separately,
+all security updates into one pull request each.
+
+**Evidence:**
+
+- [`test_repository_automation_configuration_is_project_local`](../../tests/test_project_policy.py) - `tests/test_project_policy.py::test_repository_automation_configuration_is_project_local`

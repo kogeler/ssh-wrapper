@@ -21,10 +21,11 @@ and maintenance pages explain its use.
 
 Use CPython 3.13 or 3.14. The Linux acceptance gate needs the host OpenSSH client
 tools (`ssh` and `ssh-keygen`), not a host server. Podman or Docker supplies both
-immutable actionlint and the isolated test-only SSH server. Lock generation and
-the complete aggregate use CPython 3.14 as the deterministic resolver host;
-CI runs the network-guarded tests separately on
-both supported minors. The actionlint custom-label entry teaches its parser
+immutable actionlint and the isolated test-only SSH server. The universal
+`uv.lock` does not depend on the interpreter that generates it, and both
+supported minors install the same locked graph. The complete aggregate uses
+CPython 3.14; CI runs the network-guarded tests separately on both supported
+minors. The actionlint custom-label entry teaches its parser
 the GitHub-hosted `ubuntu-26.04` preview label; it does not declare or require a
 self-hosted runner.
 
@@ -48,13 +49,14 @@ make ci
 ```
 
 `make quality` covers format, lint, strict types, Bandit, source compilation,
-version agreement, and dependency ownership. `make policy` covers lock drift,
-platform resolution, the offline dependency snapshot, and workflow lint.
+version agreement, and dependency ownership. `make policy` covers lock drift
+with `uv lock --check` and workflow lint.
 `make check` adds the network-guarded unit suite. `make ci` aggregates each
 quality, policy, coverage, ordinary live OpenSSH, documentation, audit,
 distribution, clean-install, and reproducibility gate exactly once. GitHub CI
 assigns the same gates to separate jobs instead of invoking the aggregate and
-repeating their work.
+repeating their work; one always-reporting `CI result` job aggregates their
+outcomes for branch protection.
 Use `make test-acceptance-support` for the server fixture's service-independent
 regressions and `make test-acceptance` for a focused real live run. The latter
 and `make test-fido` both build their server through `make acceptance-image`.
@@ -115,8 +117,8 @@ or an AppArmor override.
 ## Local state
 
 All five Make environments live under
-`.venvs/<machine-user-key>/cpython-<major.minor>/`, with `dev`, `test`, `package`,
-`docs`, and `lock` audiences. `tools/machine.py` runs with the selected `PY` in
+`.venvs/<machine-user-key>/cpython-<major.minor>/`: the hash-pinned `uv` and the
+`dev`, `test`, `package`, and `docs` dependency groups synced from `uv.lock`. `tools/machine.py` runs with the selected `PY` in
 isolated mode before using any prepared environment. It hashes `/etc/machine-id`
 and the local UID in a project-specific namespace; missing or invalid identity
 stops Make without falling back to a common directory.
@@ -127,8 +129,8 @@ separate environments on one machine. To select an interpreter in an editor,
 run `make venv-path PY=python3.14` and append `/dev/bin/python` or
 `/test/bin/python` to the printed path.
 
-Old `.venv` and `.venv-*` directories are left in place and are no longer used
-by Make. Environment recreation and `make clean` affect only the selected
+Old `.venv` and `.venv-*` directories, and a selected namespace's former `lock`
+environment, are left in place and are no longer used by Make. Environment recreation and `make clean` affect only the selected
 machine/user/interpreter audiences. Caches, site output, coverage, package
 output, and policy artifacts remain checkout-wide untracked state; coordinate
 build and cleanup commands when working concurrently. `make clean` removes
