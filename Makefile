@@ -7,20 +7,13 @@ SHELL := bash
 .NOTPARALLEL:
 
 PY ?= python3
-SUPPORTED_PYTHONS := 3.13 3.14
 BIN := bin
 
-DEVELOPMENT_INPUT := requirements-dev.in
-TEST_INPUT := requirements-test.in
-PACKAGE_INPUT := requirements-package.in
-DOCS_INPUT := requirements-docs.in
-DEVELOPMENT_LOCK := requirements-dev.txt
-TEST_LOCK := requirements-test.txt
-PACKAGE_LOCK := requirements-package.txt
-DOCS_LOCK := requirements-docs.txt
-LOCKS := $(DEVELOPMENT_LOCK) $(TEST_LOCK) $(PACKAGE_LOCK) $(DOCS_LOCK)
-COMPILE := --quiet --strip-extras --allow-unsafe --generate-hashes
-LOCK_UPGRADE ?=
+# uv is an ordinary PyPI package: Make installs the hash-pinned release from its
+# one owner file into the selected machine namespace. uv.lock is the only
+# committed Python lock; every other environment syncs one dependency group.
+UV_REQUIREMENTS := tools/uv/requirements.txt
+AUDIT_BASE_REF ?=
 
 VENV_ROOT := $(shell $(PY) -I tools/machine.py)
 ifeq ($(VENV_ROOT),)
@@ -28,22 +21,26 @@ $(error Cannot select machine-specific environments; check Python and /etc/machi
 endif
 VENV_DEV := $(VENV_ROOT)/dev
 VENV_DOCS := $(VENV_ROOT)/docs
-VENV_LOCK := $(VENV_ROOT)/lock
 VENV_PACKAGE := $(VENV_ROOT)/package
 VENV_TEST := $(VENV_ROOT)/test
+VENV_UV := $(VENV_ROOT)/uv
 PYTHON_DEV := $(VENV_DEV)/$(BIN)/python
 PYTHON_DOCS := $(VENV_DOCS)/$(BIN)/python
-PYTHON_LOCK := $(VENV_LOCK)/$(BIN)/python
 PYTHON_PACKAGE := $(VENV_PACKAGE)/$(BIN)/python
 PYTHON_TEST := $(VENV_TEST)/$(BIN)/python
-DEPS_DEV_STAMP := $(VENV_DEV)/.deps-installed
-DEPS_DOCS_STAMP := $(VENV_DOCS)/.deps-installed
-DEPS_LOCK_STAMP := $(VENV_LOCK)/.deps-installed
-DEPS_PACKAGE_STAMP := $(VENV_PACKAGE)/.deps-installed
-DEPS_TEST_STAMP := $(VENV_TEST)/.deps-installed
+UV := $(VENV_UV)/$(BIN)/uv
+UV_STAMP := $(VENV_UV)/.requirements.txt
+
+# Every uv command uses exactly the selected PY; uv neither downloads nor
+# prefers its own managed interpreters.
+export UV_PYTHON := $(shell $(PY) -I -c 'import sys; print(sys.executable)')
+export UV_PYTHON_DOWNLOADS := never
+export UV_PYTHON_PREFERENCE := only-system
+# --locked refuses a stale lock instead of rewriting it, --no-build accepts only
+# published third-party wheels, and --only-group omits this project itself.
+UV_SYNC = $(UV) sync --quiet --locked --no-build
 
 ARTIFACTS := .artifacts
-DEPENDENCY_SNAPSHOT := $(ARTIFACTS)/dependency-snapshot.json
 RELEASE_NOTES := $(ARTIFACTS)/release-notes.md
 SOURCE_DATE_EPOCH ?= $(shell git log -1 --format=%ct 2>/dev/null || printf '315532800')
 COVERAGE_MIN ?= 80
@@ -55,9 +52,8 @@ CONTAINER ?= $(shell command -v podman 2>/dev/null || command -v docker 2>/dev/n
 ACCEPTANCE_IMAGE_ID := $(VENV_ROOT)/acceptance-image.id
 ACCEPTANCE_DEBUG ?= 0
 
-.PHONY: help check-python check-lock-python venv-path venv-dev venv-test venv-package venv-docs venv-lock \
-	lock refresh-dependencies freeze-check lock-platform-check \
-	dependency-validate dependency-snapshot audit audit-raw outdated \
+.PHONY: help check-python venv-path venv-uv venv-dev venv-test venv-package venv-docs \
+	lock lock-check refresh-dependencies dependency-validate audit audit-raw outdated \
 	format format-check lint typecheck bandit syntax test test-full test-network-block \
 	version-check release-notes build checksums package confinement-test \
 	smoke-wheel smoke-sdist smoke reproducibility docs-build docs-audit docs-serve \
@@ -76,121 +72,56 @@ check-python:
 	}
 	@$(PY) -c 'import sys; sys.exit("CPython 3.13 or 3.14 is required") if sys.implementation.name != "cpython" or sys.version_info[:2] not in {(3, 13), (3, 14)} else None'
 
-check-lock-python: check-python
-	@$(PY) -c 'import sys; sys.exit("CPython 3.14 is required to generate locks") if sys.version_info[:2] != (3, 14) else None'
+$(UV_STAMP): $(UV_REQUIREMENTS) | check-python
+	@if [[ -e "$(VENV_UV)" ]]; then find "$(VENV_UV)" -depth -delete; fi
+	@$(PY) -m venv "$(VENV_UV)"
+	@$(VENV_UV)/$(BIN)/python -m pip install --quiet --require-hashes \
+		--only-binary=:all: --no-deps --requirement $(UV_REQUIREMENTS)
+	@cp -- $(UV_REQUIREMENTS) "$(UV_STAMP)"
 
-$(DEPS_DEV_STAMP): $(DEVELOPMENT_LOCK) | check-python
-	@if [[ -e "$(VENV_DEV)" ]]; then find "$(VENV_DEV)" -depth -delete; fi
-	@$(PY) -m venv "$(VENV_DEV)"
-	@$(PYTHON_DEV) -m pip install --quiet --require-hashes --only-binary=:all: \
-		--requirement $(DEVELOPMENT_LOCK)
-	@$(PYTHON_DEV) -m pip check
-	@cp -- $(DEVELOPMENT_LOCK) "$(DEPS_DEV_STAMP)"
+venv-uv: $(UV_STAMP) ## install the hash-pinned uv that owns every other environment
 
-venv-dev: $(DEPS_DEV_STAMP) ## install the hash-verified quality audience
+venv-dev: venv-uv ## sync the locked quality group
+	@UV_PROJECT_ENVIRONMENT='$(VENV_DEV)' $(UV_SYNC) --only-group dev
 
-$(DEPS_TEST_STAMP): $(TEST_LOCK) | check-python
-	@if [[ -e "$(VENV_TEST)" ]]; then find "$(VENV_TEST)" -depth -delete; fi
-	@$(PY) -m venv "$(VENV_TEST)"
-	@$(PYTHON_TEST) -m pip install --quiet --require-hashes --only-binary=:all: \
-		--requirement $(TEST_LOCK)
-	@$(PYTHON_TEST) -m pip check
-	@cp -- $(TEST_LOCK) "$(DEPS_TEST_STAMP)"
+venv-test: venv-uv ## sync the locked test group
+	@UV_PROJECT_ENVIRONMENT='$(VENV_TEST)' $(UV_SYNC) --only-group test
 
-venv-test: $(DEPS_TEST_STAMP) ## install the hash-verified test audience
+venv-package: venv-uv ## sync the locked packaging group
+	@UV_PROJECT_ENVIRONMENT='$(VENV_PACKAGE)' $(UV_SYNC) --only-group package
 
-$(DEPS_PACKAGE_STAMP): $(PACKAGE_LOCK) | check-python
-	@if [[ -e "$(VENV_PACKAGE)" ]]; then find "$(VENV_PACKAGE)" -depth -delete; fi
-	@$(PY) -m venv "$(VENV_PACKAGE)"
-	@$(PYTHON_PACKAGE) -m pip install --quiet --require-hashes --only-binary=:all: \
-		--requirement $(PACKAGE_LOCK)
-	@$(PYTHON_PACKAGE) -m pip check
-	@cp -- $(PACKAGE_LOCK) "$(DEPS_PACKAGE_STAMP)"
+venv-docs: venv-uv ## sync the locked documentation group
+	@UV_PROJECT_ENVIRONMENT='$(VENV_DOCS)' $(UV_SYNC) --only-group docs
 
-venv-package: $(DEPS_PACKAGE_STAMP) ## install the hash-verified packaging audience
+lock: venv-uv ## update uv.lock after editing pyproject.toml requirements
+	@$(UV) lock --quiet
+	@$(MAKE) --no-print-directory dependency-validate
 
-$(DEPS_DOCS_STAMP): $(DOCS_LOCK) | check-python
-	@if [[ -e "$(VENV_DOCS)" ]]; then find "$(VENV_DOCS)" -depth -delete; fi
-	@$(PY) -m venv "$(VENV_DOCS)"
-	@$(PYTHON_DOCS) -m pip install --quiet --require-hashes --only-binary=:all: \
-		--requirement $(DOCS_LOCK)
-	@$(PYTHON_DOCS) -m pip check
-	@cp -- $(DOCS_LOCK) "$(DEPS_DOCS_STAMP)"
+lock-check: venv-uv ## verify uv.lock matches pyproject.toml without rewriting it
+	@$(UV) lock --quiet --check
 
-venv-docs: $(DEPS_DOCS_STAMP) ## install the hash-verified documentation audience
+refresh-dependencies: venv-uv ## upgrade the complete locked graph within declared bounds
+	@$(UV) lock --quiet --upgrade
+	@$(MAKE) --no-print-directory dependency-validate
 
-$(DEPS_LOCK_STAMP): Makefile pyproject.toml tools/dependency_policy.py $(LOCKS) | check-lock-python
-	@if [[ -e "$(VENV_LOCK)" ]]; then find "$(VENV_LOCK)" -depth -delete; fi
-	@$(PY) -m venv "$(VENV_LOCK)"
-	@mapfile -t bootstrap < <($(PY) tools/dependency_policy.py bootstrap); \
-		test "$${#bootstrap[@]}" -gt 0; \
-		$(PYTHON_LOCK) -m pip install --quiet --no-deps --only-binary=:all: \
-			"$${bootstrap[@]}"
-	@$(PYTHON_LOCK) -m pip check
-	@cp -- Makefile "$(DEPS_LOCK_STAMP)"
-
-venv-lock: $(DEPS_LOCK_STAMP) ## create the isolated exact resolver environment
-
-lock: venv-lock ## regenerate all four hash locks without upgrading direct pins
-	@CUSTOM_COMPILE_COMMAND='make lock' $(PYTHON_LOCK) -m piptools compile \
-		$(COMPILE) $(LOCK_UPGRADE) --output-file=$(DEVELOPMENT_LOCK) $(DEVELOPMENT_INPUT)
-	@CUSTOM_COMPILE_COMMAND='make lock' $(PYTHON_LOCK) -m piptools compile \
-		$(COMPILE) $(LOCK_UPGRADE) --output-file=$(TEST_LOCK) $(TEST_INPUT)
-	@CUSTOM_COMPILE_COMMAND='make lock' $(PYTHON_LOCK) -m piptools compile \
-		$(COMPILE) $(LOCK_UPGRADE) --output-file=$(PACKAGE_LOCK) $(PACKAGE_INPUT)
-	@CUSTOM_COMPILE_COMMAND='make lock' $(PYTHON_LOCK) -m piptools compile \
-		$(COMPILE) $(LOCK_UPGRADE) --output-file=$(DOCS_LOCK) $(DOCS_INPUT)
-	@$(MAKE) dependency-validate
-
-refresh-dependencies: ## upgrade transitive graphs after reviewed direct-pin changes
-	@$(MAKE) lock LOCK_UPGRADE=--upgrade
-
-freeze-check: venv-lock ## reject semantic pin or hash drift in every lock
-	@temporary="$$(mktemp -d)"; trap 'find "$$temporary" -depth -delete' EXIT; \
-		cp -- $(LOCKS) "$$temporary/"; \
-		CUSTOM_COMPILE_COMMAND='make lock' $(PYTHON_LOCK) -m piptools compile \
-			$(COMPILE) --output-file="$$temporary/$(DEVELOPMENT_LOCK)" $(DEVELOPMENT_INPUT); \
-		CUSTOM_COMPILE_COMMAND='make lock' $(PYTHON_LOCK) -m piptools compile \
-			$(COMPILE) --output-file="$$temporary/$(TEST_LOCK)" $(TEST_INPUT); \
-		CUSTOM_COMPILE_COMMAND='make lock' $(PYTHON_LOCK) -m piptools compile \
-			$(COMPILE) --output-file="$$temporary/$(PACKAGE_LOCK)" $(PACKAGE_INPUT); \
-		CUSTOM_COMPILE_COMMAND='make lock' $(PYTHON_LOCK) -m piptools compile \
-			$(COMPILE) --output-file="$$temporary/$(DOCS_LOCK)" $(DOCS_INPUT); \
-		$(PY) tools/dependency_policy.py compare --candidate-root "$$temporary"
-
-lock-platform-check: venv-lock ## prove all locks resolve from supported Linux wheels
-	@for python_version in $(SUPPORTED_PYTHONS); do \
-		abi="cp$${python_version/./}"; \
-		for platform in manylinux2014_x86_64 manylinux2014_aarch64; do \
-			for lock in $(LOCKS); do \
-				$(PYTHON_LOCK) -m pip install --quiet --dry-run --ignore-installed \
-					--require-hashes --only-binary=:all: --platform "$$platform" \
-					--implementation cp --python-version "$$python_version" --abi "$$abi" \
-					--requirement "$$lock"; \
-			done; \
-		done; \
-	done
-
-dependency-validate: ## validate direct owners, pins, and all generated locks
+dependency-validate: ## validate dependency groups, uv.lock coverage, and the uv pin
 	@$(PY) tools/dependency_policy.py validate
 
-dependency-snapshot: ## build all GitHub dependency manifests offline
-	@mkdir -p "$(ARTIFACTS)"
-	@$(PY) .github/scripts/dependency_snapshot.py --output "$(DEPENDENCY_SNAPSHOT)"
+audit: venv-dev venv-uv ## fail on unreviewed advisories; AUDIT_BASE_REF fails only new ones
+	@$(PYTHON_DEV) tools/dependency_audit.py --uv '$(UV)' \
+		$(if $(AUDIT_BASE_REF),--base-ref '$(AUDIT_BASE_REF)')
 
-audit: venv-dev ## require findings to equal the exact reviewed exception set
-	@$(PYTHON_DEV) tools/dependency_audit.py
+audit-raw: venv-dev venv-uv ## print strict raw findings for the locked graph and uv
+	@temporary="$$(mktemp -d)"; trap 'find "$$temporary" -depth -delete' EXIT; \
+		$(UV) export --quiet --locked --all-groups --no-emit-project \
+			--format pylock.toml --output-file "$$temporary/pylock.toml"; \
+		$(PYTHON_DEV) -m pip_audit --strict --progress-spinner off \
+			--locked "$$temporary"; \
+		$(PYTHON_DEV) -m pip_audit --strict --progress-spinner off --disable-pip \
+			--require-hashes --requirement $(UV_REQUIREMENTS)
 
-audit-raw: venv-dev dependency-validate ## print strict raw findings for locks and resolver bootstrap
-	@temporary="$$(mktemp)"; trap 'unlink "$$temporary"' EXIT; \
-		$(PY) tools/dependency_policy.py bootstrap > "$$temporary"; \
-		$(PYTHON_DEV) -m pip_audit --strict --disable-pip --require-hashes \
-			$(foreach lock,$(LOCKS),--requirement $(lock)); \
-		$(PYTHON_DEV) -m pip_audit --strict --disable-pip --no-deps \
-			--requirement "$$temporary"
-
-outdated: venv-dev ## show available quality-tool updates
-	@$(PYTHON_DEV) -m pip list --outdated
+outdated: venv-uv ## list direct dependencies with newer releases
+	@$(UV) tree --outdated --depth=1 --all-groups
 
 format: venv-dev ## apply Ruff fixes and formatting
 	@$(VENV_DEV)/$(BIN)/ruff check --fix $(PYTHON_SOURCES)
@@ -301,7 +232,7 @@ test-fido: venv-test acceptance-image ## test the host FIDO client against the s
 
 quality: format-check lint typecheck bandit syntax version-check dependency-validate ## run static source and ownership gates
 
-policy: freeze-check lock-platform-check dependency-snapshot validate-actions ## run lock, snapshot, and workflow policy gates
+policy: lock-check validate-actions ## run lock and workflow policy gates
 
 check: quality test test-network-block ## run source-quality and unit-test gates
 
@@ -309,7 +240,7 @@ ci: quality test-full test-network-block policy test-acceptance docs-audit audit
 
 clean: ## remove only project-owned generated state
 	@for path in "$(VENV_DEV)" "$(VENV_TEST)" "$(VENV_PACKAGE)" \
-		"$(VENV_DOCS)" "$(VENV_LOCK)" .pytest_cache .ruff_cache .mypy_cache \
+		"$(VENV_DOCS)" "$(VENV_UV)" .pytest_cache .ruff_cache .mypy_cache \
 		.artifacts build dist site coverage.xml .coverage htmlcov ssh_wrapper.egg-info; do \
 		if [[ -d "$$path" ]]; then find "$$path" -depth -delete; \
 		elif [[ -e "$$path" ]]; then unlink "$$path"; fi; \

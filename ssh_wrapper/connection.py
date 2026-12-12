@@ -18,7 +18,14 @@ from dataclasses import dataclass
 from enum import StrEnum
 from pathlib import Path
 
-from ._process import complete_task, finish_tasks, spawn_owned, stop_group, wait_exit
+from ._process import (
+    complete_cleanup_after_failure,
+    complete_task,
+    finish_tasks,
+    spawn_owned,
+    stop_group,
+    wait_exit,
+)
 from .bounded import BoundedTail
 from .errors import SSHError
 from .session_environment import resolve_session_environment
@@ -478,11 +485,14 @@ class OpenSSHMaster:
             async with asyncio.timeout(CONTROL_CHECK_TIMEOUT):
                 await wait_exit(process)
                 await asyncio.gather(*drains)
-            return process.returncode or 0, stdout_tail.data, stderr_tail.data
+            outcome = (process.returncode or 0, stdout_tail.data, stderr_tail.data)
         except TimeoutError:
-            return 255, b"", b"control operation timed out"
-        finally:
-            await complete_task(asyncio.create_task(cleanup()))
+            outcome = (255, b"", b"control operation timed out")
+        except BaseException:
+            await complete_cleanup_after_failure(cleanup())
+            raise
+        await complete_task(asyncio.create_task(cleanup()))
+        return outcome
 
     def _socket_exists(self) -> bool:
         if self.control_path is None:
@@ -628,13 +638,16 @@ class OpenSSHMaster:
         """Close the owned master and remove only its private runtime state."""
         if self._close_task is None:
             self.state = ConnectionState.CLOSING
+            # Cancel synchronously: a startup step already queued must not be
+            # able to publish readiness after closure has begun.
+            if self._start_task is not None:
+                self._start_task.cancel()
             self._close_task = asyncio.create_task(self._close())
         await complete_task(self._close_task)
 
     async def _close(self) -> None:
         startup = self._start_task
-        if startup is not None and not startup.done():
-            startup.cancel()
+        if startup is not None:
             await asyncio.gather(startup, return_exceptions=True)
         try:
             if (
@@ -661,11 +674,22 @@ class OpenSSHMaster:
                 try:
                     await self._finish_stderr_drain(clear=True)
                 finally:
-                    runtime = self.runtime_dir
-                    if runtime is not None:
-                        try:
-                            if runtime.stat().st_uid == os.getuid():
-                                shutil.rmtree(runtime)
-                        except FileNotFoundError:
-                            pass
-                    self.state = ConnectionState.CLOSED
+                    try:
+                        self._remove_runtime()
+                    finally:
+                        self.state = ConnectionState.CLOSED
+
+    def _remove_runtime(self) -> None:
+        runtime = self.runtime_dir
+        if runtime is None:
+            return
+        try:
+            if runtime.stat().st_uid == os.getuid():
+                shutil.rmtree(runtime)
+        except FileNotFoundError:
+            pass
+        except OSError:
+            raise SSHError(
+                "connection_close_failed",
+                "cannot remove the private SSH runtime directory",
+            ) from None

@@ -19,7 +19,8 @@ from tools.normalize_sdist import normalize as normalize_sdist
 from tools.normalize_wheel import normalize as normalize_wheel
 
 
-def _sdist(path: Path, *, timestamp: int, owner: int) -> None:
+def _sdist(path: Path, *, timestamp: int, owner: int, user: str | None = None) -> None:
+    user = user or f"user-{owner}"
     with (
         path.open("wb") as raw,
         gzip.GzipFile(
@@ -33,7 +34,7 @@ def _sdist(path: Path, *, timestamp: int, owner: int) -> None:
         directory.mtime = timestamp
         directory.uid = owner
         directory.gid = owner
-        directory.uname = f"user-{owner}"
+        directory.uname = user
         directory.gname = f"group-{owner}"
         directory.pax_headers = {"mtime": f"{timestamp}.25"}
         target.addfile(directory)
@@ -45,7 +46,7 @@ def _sdist(path: Path, *, timestamp: int, owner: int) -> None:
         member.mtime = timestamp
         member.uid = owner
         member.gid = owner
-        member.uname = f"user-{owner}"
+        member.uname = user
         member.gname = f"group-{owner}"
         target.addfile(member, io.BytesIO(data))
 
@@ -87,6 +88,32 @@ def test_normalization_makes_equivalent_archives_byte_identical(tmp_path: Path) 
     with zipfile.ZipFile(first_wheel) as archive:
         item = archive.infolist()[0]
         assert (item.external_attr >> 16) & 0o777 == 0o644
+
+
+def test_sdist_normalization_drops_builder_identity_pax_records(
+    tmp_path: Path,
+) -> None:
+    epoch = 1_600_000_000
+    ordinary = tmp_path / "ordinary.tar.gz"
+    directory_account = tmp_path / "directory-user.tar.gz"
+    _sdist(ordinary, timestamp=1_700_000_001, owner=1000)
+    # Large IDs and long or non-ASCII names are stored as PAX records.
+    _sdist(
+        directory_account,
+        timestamp=1_700_000_001,
+        owner=1_234_567_890,
+        user="first.last.with-a-long-name@corp.example.com",
+    )
+    with tarfile.open(directory_account, mode="r:gz") as archive:
+        assert {"uid", "gid", "uname"} <= set(archive.getmembers()[1].pax_headers)
+    normalize_sdist(ordinary, epoch=epoch)
+    normalize_sdist(directory_account, epoch=epoch)
+    assert ordinary.read_bytes() == directory_account.read_bytes()
+    with tarfile.open(directory_account, mode="r:gz") as archive:
+        for member in archive.getmembers():
+            assert member.pax_headers == {}
+            assert member.uid == member.gid == 0
+            assert member.uname == member.gname == ""
 
 
 def test_normalizers_reject_pre_zip_epoch(tmp_path: Path) -> None:

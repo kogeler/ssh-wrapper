@@ -24,10 +24,10 @@ from pathlib import Path, PurePosixPath
 
 if __package__:
     from .checksums import verify as verify_checksums
-    from .dependency_policy import PolicyError, read_input
+    from .dependency_policy import PolicyError, locked_version
 else:
     from checksums import verify as verify_checksums
-    from dependency_policy import PolicyError, read_input
+    from dependency_policy import PolicyError, locked_version
 
 ROOT = Path(__file__).resolve().parents[1]
 MODULES = {
@@ -188,7 +188,7 @@ def verify_wheel(path: Path, *, root: Path, version: str, epoch: int) -> None:
             raise DistributionError("py.typed must remain an empty marker")
         if archive.read(f"{dist_info}/top_level.txt") != b"ssh_wrapper\n":
             raise DistributionError("wheel top_level.txt differs")
-        setuptools = read_input(root / "requirements-package.in").get("setuptools")
+        setuptools = locked_version(root, "setuptools")
         expected_wheel_metadata = (
             "Wheel-Version: 1.0\n"
             f"Generator: setuptools ({setuptools})\n"
@@ -196,8 +196,7 @@ def verify_wheel(path: Path, *, root: Path, version: str, epoch: int) -> None:
             "Tag: py3-none-any\n\n"
         )
         if (
-            setuptools is None
-            or archive.read(f"{dist_info}/WHEEL").decode("utf-8")
+            archive.read(f"{dist_info}/WHEEL").decode("utf-8")
             != expected_wheel_metadata
         ):
             raise DistributionError("wheel metadata or pure py3-none-any tag differs")

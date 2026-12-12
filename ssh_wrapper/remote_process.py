@@ -135,7 +135,9 @@ def main():
                 status = 70
                 break
         if child.poll() is not None:
-            return child.returncode
+            # Report a signal death as 128 + N, like POSIX shells do.
+            code = child.returncode
+            return 128 - code if code < 0 else code
         return status
     finally:
         terminate_group(child, grace)
@@ -306,13 +308,16 @@ class OwnedRemoteProcess:
         """Close ownership, reap the supervisor, and stop local drain tasks."""
         if self._close_task is None:
             self._closed = True
+            # Cancel synchronously: a startup step already queued must not be
+            # able to spawn a supervisor after closure has begun.
+            if self._start_task is not None:
+                self._start_task.cancel()
             self._close_task = asyncio.create_task(self._close())
         await complete_task(self._close_task)
 
     async def _close(self) -> None:
         startup = self._start_task
-        if startup is not None and not startup.done():
-            startup.cancel()
+        if startup is not None:
             await asyncio.gather(startup, return_exceptions=True)
         heartbeat = self._heartbeat_task
         if heartbeat is not None:

@@ -4,6 +4,74 @@ All notable changes to this independent package are documented here.
 
 ## Unreleased
 
+## [0.2.0] - 2026-12-12
+
+### Changed
+
+- Keep the runtime library free of third-party dependencies; apart from the
+  fixes below, this release reorganizes its maintainer tooling and
+  automation.
+- Replace the four pip-compile `requirements-*.in`/`.txt` pairs and the
+  isolated resolver bootstrap with one universal `uv.lock`. `pyproject.toml`
+  now declares lower-bounded `dev`, `test`, `package`, and `docs` dependency
+  groups; Make installs a hash-pinned uv from `tools/uv/requirements.txt` and
+  syncs every machine-scoped environment with `uv sync --locked --no-build`,
+  third-party wheels only.
+- Refresh every locked maintainer tool, including mypy 2.4.1, Ruff 0.17.7,
+  pytest 9.2.0, pytest-asyncio 1.5.0, build 1.6.1, setuptools 84.2.1, and
+  mkdocs-material 9.8.2, and set the pytest-asyncio fixture loop scope
+  explicitly.
+- Switch Dependabot to the native `uv` ecosystem with transitive updates, at
+  most one open version update per ecosystem, automatic rebases, a seven-day
+  cooldown, and one grouped security update, so dependency updates no longer
+  conflict with each other. A separate `pip` ecosystem updates the hash-pinned
+  uv.
+- Move the vulnerability audit into its own CI job that fails a pull request
+  only for advisories the change introduces; advisories already present in the
+  base graph are reported as warnings, and a release still audits the complete
+  graph strictly. The audit now also covers the hash-pinned uv, and stale
+  exceptions are warnings instead of failures.
+- Add one always-reporting `CI result` job for branch protection, run
+  dependency review only on pull requests, remove the custom dependency-graph
+  snapshot submission because GitHub reads `uv.lock` natively, drop pip
+  caches, and update every pinned GitHub Action.
+- Move the workflow that copies `CHANGELOG.md` into pull-request descriptions
+  from `pull_request_target`, which GitHub's default policy for public
+  repositories now blocks, to `pull_request`. It writes only for branches of
+  this repository and renders the exact head's changelog; a pull request from
+  a fork keeps its description unchanged.
+- Document that `OwnedRemoteProcess` needs a POSIX-compatible remote login
+  shell; csh and tcsh cannot run its multi-line supervisor program.
+
+### Fixed
+
+- `close()` called while `OpenSSHMaster.start()` was finishing its readiness
+  check could let `start()` report success and restore the ready state on a
+  master that was already closing. The same race could let
+  `OwnedRemoteProcess.start()` launch a remote supervisor after `close()`.
+  Closing now cancels a pending start immediately.
+- When the owned cleanup of a cancelled control check or session-environment
+  probe failed, the cleanup error replaced `CancelledError`, so a cancelled
+  `ensure_ready()` could mark a healthy master permanently lost.
+  Cancellation now always takes precedence over cleanup failures.
+- A failure to remove the private runtime directory in `OpenSSHMaster.close()`
+  raised a raw `OSError` that exposed the private path and left the master in
+  the closing state. It now raises a path-free `connection_close_failed`
+  `SSHError` and the master still ends closed.
+- `SSHError` can now be pickled and copied; reconstruction previously failed
+  because only the message was retained.
+- A supervised remote child killed by signal N now reports status 128 + N, as
+  POSIX shells do, instead of 256 - N.
+- The normalized sdist no longer keeps the builder's user and group IDs or
+  names when they were stored as PAX records, as happens with large directory
+  service IDs or long user names; such builds previously failed the sdist
+  ownership check and were not byte-identical across builders.
+- `make audit` now reports pip-audit's own diagnostic, such as a vulnerability
+  service connection error, instead of an unrelated invalid-JSON message.
+- Keep the release distribution artifact for 30 days, the longest time the
+  protected `pypi` environment can await approval; a later approval previously
+  failed because the one-day artifact had expired.
+
 ## [0.1.1] - 2026-09-08
 
 ### Fixed

@@ -50,7 +50,8 @@ result only to the initial master subprocess without mutating process state.
 JSON or legacy POSIX-quoted values MUST be decoded only as data; recovered
 runtime directories MUST themselves be validated, not only the probe path.
 Timeout and cancellation MUST reap owned probe groups even if their leaders
-exit before descendants holding output pipes.
+exit before descendants holding output pipes, and a cleanup failure MUST NOT
+replace the caller's cancellation.
 
 **Evidence:**
 
@@ -59,6 +60,7 @@ exit before descendants holding output pipes.
 - [`test_session_paths_are_decoded_as_data_without_shell_execution`](../../tests/test_session_environment.py) - `tests/test_session_environment.py::test_session_paths_are_decoded_as_data_without_shell_execution`
 - [`test_recovered_runtime_is_validated_not_only_the_probe_runtime`](../../tests/test_session_environment.py) - `tests/test_session_environment.py::test_recovered_runtime_is_validated_not_only_the_probe_runtime`
 - [`test_probe_cleanup_kills_descendants_after_the_probe_leader_exits`](../../tests/test_session_environment.py) - `tests/test_session_environment.py::test_probe_cleanup_kills_descendants_after_the_probe_leader_exits`
+- [`test_cancelled_probe_keeps_cancellation_when_cleanup_fails`](../../tests/test_session_environment.py) - `tests/test_session_environment.py::test_cancelled_probe_keeps_cancellation_when_cleanup_fails`
 
 ### `SEC-005` - Diagnostics are continuously drained and bounded
 
@@ -69,7 +71,9 @@ Public SSH errors MUST NOT expose raw stderr, executable arguments, identity
 files, or private paths.
 Control-operation output MUST also be bounded and continuously drained.
 Control checks MUST obey the startup deadline, and cancellation during local
-process creation or a control check MUST NOT abandon the subprocess.
+process creation or a control check MUST NOT abandon the subprocess. Caller
+cancellation MUST take precedence over a failure of owned cleanup, so a
+cancelled check MUST NOT mark a healthy master lost.
 
 **Evidence:**
 
@@ -79,6 +83,8 @@ process creation or a control check MUST NOT abandon the subprocess.
 - [`test_startup_deadline_also_bounds_control_checks`](../../tests/test_connection.py) - `tests/test_connection.py::test_startup_deadline_also_bounds_control_checks`
 - [`test_control_check_cancellation_reaps_its_process`](../../tests/test_connection.py) - `tests/test_connection.py::test_control_check_cancellation_reaps_its_process`
 - [`test_cancellation_during_spawn_recovers_and_reaps_the_handle`](../../tests/test_process_ownership.py) - `tests/test_process_ownership.py::test_cancellation_during_spawn_recovers_and_reaps_the_handle`
+- [`test_failed_owned_cleanup_cannot_replace_caller_cancellation`](../../tests/test_process_ownership.py) - `tests/test_process_ownership.py::test_failed_owned_cleanup_cannot_replace_caller_cancellation`
+- [`test_cancelled_check_with_failed_cleanup_keeps_a_healthy_master`](../../tests/test_connection.py) - `tests/test_connection.py::test_cancelled_check_with_failed_cleanup_keeps_a_healthy_master`
 
 ### `SEC-006` - Supervision cleans only its owned process group
 
@@ -88,6 +94,7 @@ heartbeat, lease expiry, cancelled startup, or teardown. Cleanup MUST include su
 members even when the group leader exits first or another member ignores SIGTERM.
 Natural child exit and termination signals MUST be observed independently of the
 heartbeat interval; a completed child MUST NOT wait for the next heartbeat.
+A child terminated by signal N MUST report status 128 + N.
 
 **Evidence:**
 
@@ -96,6 +103,7 @@ heartbeat interval; a completed child MUST NOT wait for the next heartbeat.
 - [`test_lease_expiry_and_malformed_frame_stop_remote_child`](../../tests/test_remote_process.py) - `tests/test_remote_process.py::test_lease_expiry_and_malformed_frame_stop_remote_child`
 - [`test_supervisor_cleans_descendants_even_after_group_leader_exits`](../../tests/test_remote_process.py) - `tests/test_remote_process.py::test_supervisor_cleans_descendants_even_after_group_leader_exits`
 - [`test_supervisor_observes_child_exit_without_waiting_for_next_heartbeat`](../../tests/test_remote_process.py) - `tests/test_remote_process.py::test_supervisor_observes_child_exit_without_waiting_for_next_heartbeat`
+- [`test_child_signal_death_reports_the_shell_status`](../../tests/test_remote_process.py) - `tests/test_remote_process.py::test_child_signal_death_reports_the_shell_status`
 
 ### `SEC-007` - Real OpenSSH acceptance uses isolated ephemeral identity
 

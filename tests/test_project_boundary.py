@@ -55,7 +55,6 @@ def test_python_and_copyright_ownership_are_exact() -> None:
 
     makefile = (ROOT / "Makefile").read_text(encoding="utf-8")
     assert 'sys.implementation.name != "cpython"' in makefile
-    assert "SUPPORTED_PYTHONS := 3.13 3.14" in makefile
     assert "sys.version_info[:2] not in {(3, 13), (3, 14)}" in makefile
 
 

@@ -15,7 +15,14 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 
-from ._process import complete_task, finish_tasks, spawn_owned, stop_group, wait_exit
+from ._process import (
+    complete_cleanup_after_failure,
+    complete_task,
+    finish_tasks,
+    spawn_owned,
+    stop_group,
+    wait_exit,
+)
 
 SESSION_ENVIRONMENT_VARIABLES = (
     "DISPLAY",
@@ -97,17 +104,21 @@ async def _run_probe(
         finally:
             await finish_tasks((stdout_task, stderr_task), PROBE_STOP_TIMEOUT)
 
+    result: _ProbeResult | None
     try:
         async with asyncio.timeout(PROBE_TIMEOUT):
             await wait_exit(process)
             await asyncio.gather(stdout_task, stderr_task)
-        return _ProbeResult(
+        result = _ProbeResult(
             process.returncode or 0, stdout_task.result(), stderr_task.result()
         )
     except TimeoutError:
-        return None
-    finally:
-        await complete_task(asyncio.create_task(cleanup()))
+        result = None
+    except BaseException:
+        await complete_cleanup_after_failure(cleanup())
+        raise
+    await complete_task(asyncio.create_task(cleanup()))
+    return result
 
 
 def _resolve_optional_program(name: str) -> Path | None:

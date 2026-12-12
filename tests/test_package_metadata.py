@@ -135,7 +135,7 @@ def test_inline_typing_configuration_is_packaged() -> None:
     assert 'message.get("Keywords")' in verifier
     assert 'message.get_all("Classifier", [])' in verifier
     assert 'message.get_all("Requires-Dist", [])' in verifier
-    assert 'read_input(root / "requirements-package.in").get("setuptools")' in verifier
+    assert 'locked_version(root, "setuptools")' in verifier
     assert 'files["PKG-INFO"] != files["ssh_wrapper.egg-info/PKG-INFO"]' in verifier
     assert "mypy" in (ROOT / "tools/smoke_distribution.py").read_text(encoding="utf-8")
 

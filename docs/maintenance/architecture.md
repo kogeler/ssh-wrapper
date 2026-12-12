@@ -60,8 +60,9 @@ docs/user/                public usage guidance
 docs/maintenance/         maintainer procedures and rationale
 .github/workflows/        event-separated automation
 tools/machine.py          maintainer environment namespace selector
-requirements-*.in         four exact direct tool audiences
-requirements-*.txt        four generated hash locks
+tools/uv/requirements.txt the one hash-pinned uv
+pyproject.toml            package metadata and four maintainer dependency groups
+uv.lock                   the one universal generated hash lock
 ```
 
 The [API contract](../contracts/api.md) and

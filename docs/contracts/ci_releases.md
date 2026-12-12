@@ -4,8 +4,8 @@
 
 ### `CIR-001` - Workflow topology is event-driven and immutable
 
-**Contract:** The repository MUST contain only CI, dependency submission,
-Pages, PR-body, and release workflows. Every GitHub-hosted job MUST run on
+**Contract:** The repository MUST contain only CI, Pages, PR-body, and release
+workflows. Every GitHub-hosted job MUST run on
 `ubuntu-26.04`; external actions MUST use full commit SHAs; validator images
 MUST use immutable digests; checkout credentials MUST not persist; and every
 workflow MUST declare permissions and concurrency.
@@ -18,11 +18,14 @@ workflow MUST declare permissions and concurrency.
 ### `CIR-002` - Quality, compatibility, package, and OpenSSH remain visible gates
 
 **Contract:** Reusable CI MUST assign source/policy, compatibility/coverage,
-distribution, hermetic OpenSSH, dependency review with an every-event exact-lock
-audit, Python and Actions CodeQL, and version progression to visible scoped
-jobs. Compatibility MUST run once for each declared Python minor; every other
-expensive gate MUST run once per invocation. No umbrella job MAY repeat another
-job's tests or build.
+distribution, hermetic OpenSSH, an every-event vulnerability audit, pull-request
+dependency review, Python and Actions CodeQL, and version progression to
+visible scoped jobs. The audit MUST compare a pull request with its exact base
+and MUST be strict for release and manual runs. Dependency review MUST run only
+for pull requests and review only same-repository heads, because forks receive
+no dependency-graph access. Compatibility MUST run once for each declared
+Python minor; every other expensive gate MUST run once per invocation. No
+umbrella job MAY repeat another job's tests or build.
 
 **Evidence:**
 
@@ -31,27 +34,31 @@ job's tests or build.
 ### `CIR-003` - Write permissions are job-scoped
 
 **Contract:** Default workflow permission MUST be read-only contents. Only
-CodeQL MAY write security events, dependency submission MAY write contents,
-Pages deploy MAY write Pages and OIDC, PR-body automation MAY write pull
-requests, PyPI publication MAY write OIDC, and final GitHub publication MAY
-write contents. Each exception MUST be confined to its owning job.
+CodeQL MAY write security events, Pages deploy MAY write Pages and OIDC,
+PR-body automation MAY write pull requests, PyPI publication MAY write OIDC,
+and final GitHub publication MAY write contents. Each exception MUST be
+confined to its owning job.
 
 **Evidence:**
 
 - [`test_workflow_write_permissions_are_confined`](../../tests/test_ci_policy.py) - `tests/test_ci_policy.py::test_workflow_write_permissions_are_confined`
 
-### `CIR-004` - PR-body automation treats head content as bounded data
+### `CIR-004` - PR-body automation writes only for same-repository pull requests
 
-**Contract:** PR-body automation MUST be the only `pull_request_target`
-boundary, run only for pull requests that change `CHANGELOG.md`, execute only
-trusted default-branch code, read a bounded head changelog through the API as
-inert data, preserve manual body text, and refuse concurrent overwrite. It MUST
-select the newest populated level-two section, including `Unreleased` without
-a version change, and reject malformed or reserved managed markers.
+**Contract:** No workflow MAY use `pull_request_target`. PR-body automation
+MUST run on `pull_request` only for pull requests that change `CHANGELOG.md`
+and only when the head repository is this repository, so the pull-request write
+token never reaches fork code and a fork's body stays unchanged. It MUST hold
+only read-only contents and pull-request write permission in its single job,
+use no secrets or package installs, check out the exact head without persisted
+credentials, build the managed section from that head's bounded
+`CHANGELOG.md`, preserve manual body text, and refuse concurrent overwrite. It
+MUST select the newest populated level-two section, including `Unreleased`
+without a version change, and reject malformed or reserved managed markers.
 
 **Evidence:**
 
-- [`test_pr_body_is_only_pull_request_target_boundary`](../../tests/test_ci_policy.py) - `tests/test_ci_policy.py::test_pr_body_is_only_pull_request_target_boundary`
+- [`test_pr_body_is_a_same_repository_metadata_write_boundary`](../../tests/test_ci_policy.py) - `tests/test_ci_policy.py::test_pr_body_is_a_same_repository_metadata_write_boundary`
 - [`test_pr_body_preserves_manual_text_and_replaces_only_managed_content`](../../tests/test_release_helpers.py) - `tests/test_release_helpers.py::test_pr_body_preserves_manual_text_and_replaces_only_managed_content`
 - [`test_pr_body_prefers_populated_unreleased_without_a_version_change`](../../tests/test_release_helpers.py) - `tests/test_release_helpers.py::test_pr_body_prefers_populated_unreleased_without_a_version_change`
 - [`test_pr_body_rejects_malformed_markers_and_empty_notes`](../../tests/test_release_helpers.py) - `tests/test_release_helpers.py::test_pr_body_rejects_malformed_markers_and_empty_notes`
@@ -77,8 +84,9 @@ release; drafts and prereleases MUST NOT count as published stable versions.
 **Contract:** Reusable CI's distribution job MUST build and smoke the
 wheel/sdist once and, for the trusted release caller only, upload that exact
 pair as one immutable workflow artifact. No other maintained workflow MAY set
-that upload input. Release jobs MUST consume it without any rebuild for PyPI
-and GitHub. Published or draft tags, targets, notes, metadata, asset names,
+that upload input. The artifact MUST outlive the 30-day window in which a
+protected publication environment can await approval. Release jobs MUST
+consume it without any rebuild for PyPI and GitHub. Published or draft tags, targets, notes, metadata, asset names,
 sizes, and hashes MUST be verified; conflict MUST fail without moving tags,
 deleting assets, or overwriting files.
 
@@ -97,16 +105,17 @@ conflicting publication state MUST fail closed.
 - [`test_unfinished_publication_requires_ci_and_only_missing_targets`](../../tests/test_release_workflow.py) - `tests/test_release_workflow.py::test_unfinished_publication_requires_ci_and_only_missing_targets`
 - [`test_publication_conflicts_fail_before_enabling_release`](../../tests/test_release_workflow.py) - `tests/test_release_workflow.py::test_publication_conflicts_fail_before_enabling_release`
 
-### `CIR-007` - Dependency submission is trusted-main-only
+### `CIR-007` - Dependency graph submission is native
 
-**Contract:** Dependency submission MUST trigger only on direct `main` pushes
-that change dependency ownership, a lock, or snapshot automation; derive and
-validate all four manifests offline; verify the expected repository and payload
-shape; and use only its job-scoped standard token and contents write.
+**Contract:** No workflow MAY submit a custom dependency snapshot or hold
+contents write permission for that purpose. GitHub MUST derive the dependency
+graph from the committed root `uv.lock`, which the native Dependabot `uv`
+ecosystem also maintains.
 
 **Evidence:**
 
-- [`test_dependency_submission_is_trusted_main_only`](../../tests/test_ci_policy.py) - `tests/test_ci_policy.py::test_dependency_submission_is_trusted_main_only`
+- [`test_dependency_graph_uses_the_native_lock_without_submission`](../../tests/test_ci_policy.py) - `tests/test_ci_policy.py::test_dependency_graph_uses_the_native_lock_without_submission`
+- [`test_workflow_write_permissions_are_confined`](../../tests/test_ci_policy.py) - `tests/test_ci_policy.py::test_workflow_write_permissions_are_confined`
 
 ### `CIR-008` - Documentation changes build before merge and deploy from main
 
@@ -218,3 +227,16 @@ bounded stderr output only; it MUST NOT alter network or security arguments.
 - [`test_podman_pasta_avoids_the_shared_rootless_bridge_cleanup`](../../tests/test_acceptance_support.py) - `tests/test_acceptance_support.py::test_podman_pasta_avoids_the_shared_rootless_bridge_cleanup`
 - [`test_make_debug_option_changes_only_engine_logging`](../../tests/test_acceptance_support.py) - `tests/test_acceptance_support.py::test_make_debug_option_changes_only_engine_logging`
 - [`test_invalid_debug_option_fails_without_an_engine_call`](../../tests/test_acceptance_support.py) - `tests/test_acceptance_support.py::test_invalid_debug_option_fails_without_an_engine_call`
+
+### `CIR-015` - One always-reporting CI result gates the default branch
+
+**Contract:** Reusable CI MUST end with one `CI result` job that depends on
+every other CI job and always reports. It MUST fail when any job failed or was
+cancelled, and on a pull request also when any job was skipped; only
+Dependency Review MAY be skipped by design outside pull requests. The
+default-branch ruleset MUST require only this check, so renamed jobs or matrix
+changes cannot leave a pull request waiting for a check that never reports.
+
+**Evidence:**
+
+- [`test_ci_reports_one_required_result`](../../tests/test_ci_policy.py) - `tests/test_ci_policy.py::test_ci_reports_one_required_result`

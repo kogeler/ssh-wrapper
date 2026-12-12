@@ -27,7 +27,6 @@ def _all_workflows() -> str:
 def test_workflow_set_is_event_driven_and_every_action_is_sha_pinned() -> None:
     assert {path.name for path in WORKFLOWS.glob("*.yml")} == {
         "ci.yml",
-        "dependency-submission.yml",
         "pages.yml",
         "pr-body.yml",
         "release.yml",
@@ -62,29 +61,48 @@ def test_workflow_write_permissions_are_confined() -> None:
     assert combined.count("security-events: write") == 2
     assert workflows["ci.yml"].count("security-events: write") == 1
     assert workflows["release.yml"].count("security-events: write") == 1
-    assert combined.count("contents: write") == 2
+    assert combined.count("contents: write") == 1
+    assert workflows["release.yml"].count("contents: write") == 1
     assert combined.count("pages: write") == 1
     assert combined.count("id-token: write") == 2
     assert combined.count("pull-requests: write") == 1
-    assert "dependency-submission:\n" in workflows["dependency-submission.yml"]
+    assert workflows["pr-body.yml"].count("pull-requests: write") == 1
     assert "publish-github:\n" in workflows["release.yml"]
     assert "publish-pypi:\n" in workflows["release.yml"]
     assert "deploy:\n" in workflows["pages.yml"]
     assert "update:\n" in workflows["pr-body.yml"]
 
 
+def _job(workflow: str, name: str) -> str:
+    """Return one top-level job block from a workflow."""
+    jobs = workflow.split("\njobs:\n", 1)[1]
+    match = re.search(
+        rf"^  {re.escape(name)}:\n.*?(?=^  [a-z][a-z0-9-]*:\n|\Z)",
+        jobs,
+        re.MULTILINE | re.DOTALL,
+    )
+    assert match is not None, name
+    return match.group()
+
+
+def _job_names(workflow: str) -> list[str]:
+    jobs = workflow.split("\njobs:\n", 1)[1]
+    return re.findall(r"^  ([a-z][a-z0-9-]*):\n", jobs, re.MULTILINE)
+
+
 def test_ci_preserves_quality_python_package_and_openssh_gates() -> None:
     ci = _workflow("ci.yml")
-    for job in (
-        "quality:",
-        "compatibility:",
-        "distribution:",
-        "openssh-acceptance:",
-        "dependency-review:",
-        "codeql:",
-        "version:",
-    ):
-        assert job in ci
+    assert _job_names(ci) == [
+        "quality",
+        "compatibility",
+        "distribution",
+        "openssh-acceptance",
+        "audit",
+        "dependency-review",
+        "codeql",
+        "version",
+        "result",
+    ]
     for relationship in (
         "make quality policy PY=python",
         "python-version: ${{ matrix.python }}",
@@ -93,7 +111,7 @@ def test_ci_preserves_quality_python_package_and_openssh_gates() -> None:
         "make test-full test-network-block PY=python",
         "make package smoke reproducibility PY=python",
         "make test-acceptance PY=python",
-        "make audit PY=python",
+        'make audit PY=python AUDIT_BASE_REF="$AUDIT_BASE_REF"',
         "actions/dependency-review-action@",
         "github/codeql-action/init@",
         "github/codeql-action/analyze@",
@@ -104,10 +122,11 @@ def test_ci_preserves_quality_python_package_and_openssh_gates() -> None:
     assert "openssh-server=" not in ci and "command -v sshd" not in ci
     assert "push:\n    branches:\n      - main" not in ci
     assert "windows-" not in ci and "macos-" not in ci
+    # uv.lock is the only package source; no job restores a pip cache.
+    assert "cache: pip" not in _all_workflows()
+    assert "cache-dependency-path" not in _all_workflows()
 
-    compatibility_job = ci.split("  compatibility:\n", 1)[1].split(
-        "\n  distribution:\n", 1
-    )[0]
+    compatibility_job = _job(ci, "compatibility")
     assert re.findall(
         r'^          - "(3\.[0-9]+)"$', compatibility_job, re.MULTILINE
     ) == [
@@ -115,15 +134,51 @@ def test_ci_preserves_quality_python_package_and_openssh_gates() -> None:
         "3.14",
     ]
 
-    dependency_job = ci.split("  dependency-review:\n", 1)[1].split("\n  codeql:\n", 1)[
-        0
-    ]
-    assert not re.search(r"^    if:", dependency_job, re.MULTILINE)
-    assert dependency_job.count("make audit PY=python") == 1
-    assert "github.event_name == 'pull_request'" in dependency_job
-    assert "github.event.pull_request.head.repo.full_name == github.repository" in (
-        dependency_job
+    audit_job = _job(ci, "audit")
+    assert not re.search(r"^    if:", audit_job, re.MULTILINE)
+    assert audit_job.count("make audit PY=python") == 1
+    assert "fetch-depth: 0" in audit_job
+    assert "!inputs.upload_distributions &&" in audit_job
+    assert "github.event.pull_request.base.sha ||" in audit_job
+
+    dependency_job = _job(ci, "dependency-review")
+    assert "    if: github.event_name == 'pull_request'\n" in dependency_job
+    assert (
+        "        if: github.event.pull_request.head.repo.full_name == "
+        "github.repository\n" in dependency_job
     )
+    assert "make " not in dependency_job
+
+    # Each job prepares only the locked group its Make targets need.
+    for job, command in (
+        ("quality", "make quality policy PY=python"),
+        ("compatibility", "make test-full test-network-block PY=python"),
+        ("distribution", "make package smoke reproducibility PY=python"),
+        ("openssh-acceptance", "make test-acceptance PY=python"),
+        ("audit", "make audit PY=python"),
+    ):
+        assert _job(ci, job).count("        run: make ") == 1
+        assert command in _job(ci, job)
+
+
+def test_ci_reports_one_required_result() -> None:
+    ci = _workflow("ci.yml")
+    result = _job(ci, "result")
+
+    assert "    name: CI result\n" in result
+    assert "    if: always()\n" in result
+    needs = re.findall(r"^      - ([a-z-]+)$", result, re.MULTILINE)
+    assert set(needs) == set(_job_names(ci)) - {"result"}
+    assert "contains(needs.*.result, 'failure')" in result
+    assert "contains(needs.*.result, 'cancelled')" in result
+    assert (
+        "(github.event_name == 'pull_request' && "
+        "contains(needs.*.result, 'skipped'))" in result
+    )
+    assert "        run: exit 1\n" in result
+    assert "uses:" not in result
+    releases = (ROOT / "docs/maintenance/releases.md").read_text(encoding="utf-8")
+    assert "Require only the `CI result` check" in releases
 
 
 def test_ci_has_one_owner_per_library_gate_and_no_application_builds() -> None:
@@ -155,19 +210,35 @@ def test_ci_has_one_owner_per_library_gate_and_no_application_builds() -> None:
         assert marker not in combined.casefold()
 
 
-def test_pr_body_is_only_pull_request_target_boundary() -> None:
+def test_pr_body_is_a_same_repository_metadata_write_boundary() -> None:
     workflow = _workflow("pr-body.yml")
-    combined = _all_workflows()
 
-    assert combined.count("pull_request_target:") == 1
-    assert "    paths:\n      - CHANGELOG.md" in workflow
-    assert "Check out trusted default branch" in workflow
-    assert "github.rest.repos.getContent" in workflow
-    assert "1_000_000" in workflow
-    assert "github.rest.pulls.update" in workflow
-    assert "ref: ${{ github.event.pull_request.head.sha }}" not in workflow
-    assert "Pull-request body changed" in workflow
-    assert "secrets." not in workflow
+    assert "pull_request_target:" not in _all_workflows()
+    triggers = workflow.split("\non:\n", 1)[1].split("\npermissions:", 1)[0]
+    assert triggers.startswith("  pull_request:\n    branches:\n      - main\n")
+    assert "    paths:\n      - CHANGELOG.md" in triggers
+    assert "permissions:\n  contents: read\n" in workflow
+    update = _job(workflow, "update")
+    assert _job_names(workflow) == ["update"]
+    assert (
+        "    if: github.event.pull_request.head.repo.full_name == github.repository\n"
+        in update
+    )
+    assert "    permissions:\n      contents: read\n      pull-requests: write\n" in (
+        update
+    )
+    assert update.count("actions/checkout@") == 1
+    assert "          ref: ${{ github.event.pull_request.head.sha }}\n" in update
+    assert "          persist-credentials: false\n" in update
+    assert "python .github/scripts/pr_body.py" in update
+    assert "--changelog CHANGELOG.md" in update
+    assert update.count("github.rest.pulls.get") == 2
+    assert update.count("github.rest.pulls.update") == 1
+    assert "Pull-request body changed" in update
+    for forbidden in ("contents: write", "pip install", "secrets.", "getContent"):
+        assert forbidden not in workflow
+    helper = (ROOT / ".github/scripts/pr_body.py").read_text(encoding="utf-8")
+    assert "MAX_CHANGELOG_BYTES = 1_000_000" in helper
 
 
 def test_version_job_compares_exact_base_and_head() -> None:
@@ -199,7 +270,7 @@ def test_release_reuses_ci_and_shared_python_distributions() -> None:
         "Publish matching GitHub release"
     )
     assert "compression-level: 0" in ci
-    assert "retention-days: 1" in ci
+    assert "retention-days: 30" in ci
     release_ci = release.split("\n  ci:", 1)[1].split("\n  publish-pypi:", 1)[0]
     assert "needs: release-state" in release_ci
     assert "if: needs.release-state.outputs.release_required == 'true'" in release_ci
@@ -232,21 +303,16 @@ def test_release_state_is_exact_and_recovery_is_non_destructive() -> None:
     assert "overwrite" not in release.casefold()
 
 
-def test_dependency_submission_is_trusted_main_only() -> None:
-    workflow = _workflow("dependency-submission.yml")
+def test_dependency_graph_uses_the_native_lock_without_submission() -> None:
+    workflows = _all_workflows()
 
-    assert "push:" in workflow
-    assert "pull_request" not in workflow and "workflow_dispatch" not in workflow
-    assert '      - "requirements-*.txt"' in workflow
-    assert '      - "requirements-*.in"' in workflow
-    assert "      - pyproject.toml" in workflow
-    assert 'context.ref !== "refs/heads/main"' in workflow
-    assert "EXPECTED_REPOSITORY: kogeler/ssh-wrapper" in workflow
-    assert workflow.count("contents: write") == 1
-    assert "make dependency-snapshot" in workflow
-    for lock in ("dev", "docs", "package", "test"):
-        assert f'"requirements-{lock}.txt"' in workflow
-    assert "POST /repos/{owner}/{repo}/dependency-graph/snapshots" in workflow
+    assert not (WORKFLOWS / "dependency-submission.yml").exists()
+    assert not (ROOT / ".github/scripts/dependency_snapshot.py").exists()
+    assert "dependency-graph/snapshots" not in workflows
+    assert "make dependency-snapshot" not in workflows
+    assert (ROOT / "uv.lock").is_file()
+    dependabot = (ROOT / ".github/dependabot.yml").read_text(encoding="utf-8")
+    assert "  - package-ecosystem: uv\n    directory: /\n" in dependabot
 
 
 def test_pages_validates_prs_and_confines_publish_permissions() -> None:
@@ -254,7 +320,9 @@ def test_pages_validates_prs_and_confines_publish_permissions() -> None:
 
     assert "pull_request:" in pages and "push:" in pages
     assert '      - "docs/**"' in pages
-    assert pages.count('      - "requirements-docs.in"') == 2
+    assert pages.count('      - "uv.lock"') == 2
+    assert pages.count('      - "tools/uv/requirements.txt"') == 2
+    assert "requirements-docs" not in pages
     assert "make docs-audit PY=python" in pages
     assert pages.count("pages: write") == 1
     assert pages.count("id-token: write") == 1

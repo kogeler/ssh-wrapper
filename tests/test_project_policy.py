@@ -21,13 +21,14 @@ ROOT = Path(__file__).resolve().parents[1]
 def test_make_exposes_every_governance_boundary() -> None:
     makefile = (ROOT / "Makefile").read_text(encoding="utf-8")
     targets = {
+        "venv-uv",
         "lock",
+        "lock-check",
         "refresh-dependencies",
-        "freeze-check",
-        "lock-platform-check",
         "dependency-validate",
-        "dependency-snapshot",
         "audit",
+        "audit-raw",
+        "outdated",
         "format-check",
         "test-full",
         "version-check",
@@ -49,13 +50,18 @@ def test_make_exposes_every_governance_boundary() -> None:
     }
     for target in targets:
         assert re.search(rf"^{re.escape(target)}:", makefile, re.MULTILINE), target
-    assert not re.search(r"^version-sync:", makefile, re.MULTILINE)
-    assert makefile.count("--require-hashes") >= 5
-    assert makefile.count("--only-binary=:all:") >= 5
-    assert "SUPPORTED_PYTHONS := 3.13 3.14" in makefile
-    assert '--python-version "$$python_version" --abi "$$abi"' in makefile
-    assert "check-lock-python: check-python" in makefile
-    assert "CPython 3.14 is required to generate locks" in makefile
+    for retired in (
+        "version-sync",
+        "venv-lock",
+        "freeze-check",
+        "lock-platform-check",
+        "dependency-snapshot",
+        "check-lock-python",
+    ):
+        assert not re.search(rf"^{retired}:", makefile, re.MULTILINE), retired
+    assert makefile.count("--require-hashes") == 2
+    assert makefile.count("--only-binary=:all:") == 1
+    assert "CPython 3.13 or 3.14 is required" in makefile
     assert "--network=none" in makefile
     assert "--read-only" in makefile and "--cap-drop=all" in makefile
     assert "tools/build_distributions.py" in makefile
@@ -67,17 +73,54 @@ def test_make_exposes_every_governance_boundary() -> None:
     assert ".venv-lint" not in makefile
     assert ".github/scripts/release_notes.py" not in makefile
     assert ".github/scripts docs/site -type f" in makefile
+    quality = re.search(r"^quality: ([^#\n]+)", makefile, re.MULTILINE)
+    assert quality is not None and "dependency-validate" in quality.group(1).split()
     gitignore = (ROOT / ".gitignore").read_text(encoding="utf-8")
     assert ".venv-smoke" not in gitignore and ".venv-lint" not in gitignore
 
 
+def _dependabot_updates() -> dict[str, dict[str, object]]:
+    """Parse the small Dependabot document without a YAML dependency."""
+    updates: dict[str, dict[str, object]] = {}
+    text = (ROOT / ".github/dependabot.yml").read_text(encoding="utf-8")
+    for block in text.split("\n  - package-ecosystem: ")[1:]:
+        ecosystem, _, body = block.partition("\n")
+        settings: dict[str, object] = {"body": body}
+        for key in (
+            "directory",
+            "open-pull-requests-limit",
+            "rebase-strategy",
+            "versioning-strategy",
+        ):
+            match = re.search(rf"^    {key}: (\S+)$", body, re.MULTILINE)
+            if match is not None:
+                settings[key] = match.group(1)
+        updates[ecosystem] = settings
+    return updates
+
+
 def test_repository_automation_configuration_is_project_local() -> None:
-    dependabot = (ROOT / ".github/dependabot.yml").read_text(encoding="utf-8")
-    assert dependabot.count("package-ecosystem:") == 2
-    assert dependabot.count("directory: /") == 2
-    assert "package-ecosystem: pip" in dependabot
-    assert "package-ecosystem: github-actions" in dependabot
-    assert "exclude-paths:\n      - pyproject.toml" in dependabot
+    updates = _dependabot_updates()
+    assert set(updates) == {"uv", "pip", "github-actions"}
+    assert updates["uv"]["directory"] == "/"
+    assert updates["pip"]["directory"] == "/tools/uv"
+    assert updates["github-actions"]["directory"] == "/"
+    for update in updates.values():
+        body = str(update["body"])
+        # One open version update per ecosystem never conflicts with another.
+        assert update["open-pull-requests-limit"] == "1"
+        assert update["rebase-strategy"] == "auto"
+        assert "    cooldown:\n      default-days: 7\n" in body
+        assert "ignore:" not in body and "exclude-paths:" not in body
+    python = str(updates["uv"]["body"])
+    assert updates["uv"]["versioning-strategy"] == "increase-if-necessary"
+    assert "    allow:\n      - dependency-type: all\n" in python
+    for name in ("uv", "github-actions"):
+        body = str(updates[name]["body"])
+        # Every security fix for an ecosystem arrives in one grouped update.
+        assert body.count('        patterns:\n          - "*"') == 2
+        assert body.count("        applies-to: security-updates\n") == 1
+    assert "groups:" not in str(updates["pip"]["body"])
     exceptions = (ROOT / ".github/dependency-audit-exceptions.json").read_text(
         encoding="utf-8"
     )
@@ -162,7 +205,7 @@ def test_reference_provenance_and_contract_namespaces_are_permanent() -> None:
 
 def test_dependency_policy_runs_without_an_external_checkout() -> None:
     completed = subprocess.run(
-        [sys.executable, str(ROOT / "tools/dependency_policy.py"), "validate"],
+        [sys.executable, "-I", str(ROOT / "tools/dependency_policy.py"), "validate"],
         cwd=ROOT,
         check=False,
         capture_output=True,
